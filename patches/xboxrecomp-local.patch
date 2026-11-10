@@ -21176,3 +21176,80 @@ index a5b912c..303da19 100644
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
  /* Rows per displayed row: 2 for a 2x2 anti-aliased surface, else 1. */
  void xbox_FramebufferWindowSetAA(uint32_t sy);
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 775612f..f7eb6db 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -2233,7 +2233,10 @@ class Lifter:
+     def _lift_imul(self, insn, ops):
+         nops = len(ops)
+         if nops == 1:
+-            # One operand: edx:eax = eax * ops[0]
++            # One operand: edx:eax = eax * ops[0], or narrower (see
++            # _lift_narrow_muldiv); "imul cl" must not touch edx.
++            if (_operand_width(ops[0]) or 4) < 4:
++                return self._lift_narrow_muldiv(ops, "imul")
+             src = _fmt_operand_read(ops[0])
+             return [
+                 f"{{ int64_t _r = (int64_t)(int32_t)eax * (int64_t)(int32_t){src};",
+@@ -2254,6 +2257,8 @@ class Lifter:
+     def _lift_muldiv(self, insn, ops, m):
+         if len(ops) < 1:
+             return [f"/* {m}: no operand */"]
++        if (_operand_width(ops[0]) or 4) < 4:
++            return self._lift_narrow_muldiv(ops, m)
+         src = _fmt_operand_read(ops[0])
+         if m == "mul":
+             return [
+@@ -2274,6 +2279,51 @@ class Lifter:
+             ]
+         return [f"/* {m}: unhandled */"]
+ 
++    def _lift_narrow_muldiv(self, ops, m):
++        """One-operand mul/imul/div/idiv on an 8- or 16-bit operand.
++
++        The byte forms work in ax alone: "imul cl" is ax = al * cl, and
++        "div cl" divides ax, quotient to al, remainder to ah. The word forms
++        use dx:ax. Lifting them at 32 bits multiplies all of eax and writes
++        edx, which the byte form never touches: Sega GT Online keeps a pointer
++        in edx across "imul cl" and then stored through 0xFFFFFFF9.
++        """
++        src = _fmt_operand_read(ops[0])
++        if _operand_width(ops[0]) == 1:
++            if m == "mul":
++                return [f"SET_LO16(eax, (uint16_t)((uint32_t)LO8(eax) * (uint32_t)(uint8_t){src}));"]
++            if m == "imul":
++                return [f"SET_LO16(eax, (uint16_t)((int32_t)(int8_t)LO8(eax) * (int32_t)(int8_t){src}));"]
++            if m == "div":
++                return [
++                    f"{{ uint32_t _n = LO16(eax), _d = (uint8_t){src};",
++                    f"  SET_LO16(eax, (uint16_t)(((_n % _d) << 8) | (uint8_t)(_n / _d))); }}"
++                ]
++            if m == "idiv":
++                return [
++                    f"{{ int32_t _n = (int16_t)LO16(eax), _d = (int8_t){src};",
++                    f"  SET_LO16(eax, (uint16_t)(((uint32_t)(uint8_t)(_n % _d) << 8) | (uint8_t)(_n / _d))); }}"
++                ]
++        else:
++            if m in ("mul", "imul"):
++                t = "uint32_t" if m == "mul" else "int32_t"
++                c = "uint16_t" if m == "mul" else "int16_t"
++                return [
++                    f"{{ uint32_t _r = (uint32_t)(({t})({c})LO16(eax) * ({t})({c}){src});",
++                    f"  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16); }}"
++                ]
++            if m == "div":
++                return [
++                    f"{{ uint32_t _n = ((uint32_t)LO16(edx) << 16) | LO16(eax), _d = (uint16_t){src};",
++                    f"  SET_LO16(eax, _n / _d); SET_LO16(edx, _n % _d); }}"
++                ]
++            if m == "idiv":
++                return [
++                    f"{{ int32_t _n = (int32_t)(((uint32_t)LO16(edx) << 16) | LO16(eax)), _d = (int16_t){src};",
++                    f"  SET_LO16(eax, (uint16_t)(_n / _d)); SET_LO16(edx, (uint16_t)(_n % _d)); }}"
++                ]
++        return [f"/* {m}: unhandled width */"]
++
+     def _lift_shift(self, insn, ops, c_op):
+         if len(ops) < 2:
+             return [f"/* shift: bad operands */"]
