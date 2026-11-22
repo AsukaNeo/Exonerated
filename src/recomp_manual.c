@@ -235,10 +235,39 @@ void recomp_unimpl(const char *text, uint32_t va)
  * makes it player 1. Some game code reads only player 1's record.
  * Rumble needs nothing here: the game's XInputSetState (sub_0024451B) goes
  * out as a USB output report, which the OHCI model hands to usb_gamepad.c
- * and on to the host pad. */
+ * and on to the host pad.
+ *
+ * Pad scripts (RECOMP_PAD_SCRIPT, RECOMP_PAD_LIVE, RECOMP_PAD_PRESS) are
+ * applied to the USB pad's input report, which XPP ignores. So when one is
+ * set, the state comes from that report instead (usb_gamepad_report: the
+ * host pad and keyboard with the script on top), which also works with no
+ * pad plugged in. Without a script nothing changes. */
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern uint32_t xbox_InputGetState(uint32_t port, void *state);
+extern int usb_gamepad_report(int pad, uint8_t *out, int max);
 extern void sub_002444AC_gen(void);
+
+/* The 20-byte XID input report as the console's XINPUT_STATE gamepad:
+ * digital byte 2 (byte 3 reserved), analog 4..11, sticks 12..19 LE. */
+static int dr_scripted_state(uint32_t pad, void *state)
+{
+    static int scripted = -1;
+    uint8_t rep[20], *s = (uint8_t *)state;
+    int i;
+
+    if (scripted < 0)
+        scripted = getenv("RECOMP_PAD_SCRIPT") || getenv("RECOMP_PAD_LIVE")
+                   || getenv("RECOMP_PAD_PRESS");
+    if (!scripted || usb_gamepad_report((int)pad, rep, (int)sizeof rep) != 20)
+        return 0;
+    memset(s, 0, 22);
+    s[4] = rep[2];                         /* wButtons, low byte */
+    s[5] = rep[3];
+    for (i = 0; i < 8; i++)
+        s[6 + i] = rep[4 + i];             /* bAnalogButtons */
+    memcpy(s + 14, rep + 12, 8);           /* sThumbLX LY RX RY */
+    return 1;
+}
 #pragma pack(push, 2)
 typedef struct { uint32_t packet; uint16_t buttons; uint8_t analog[8]; int16_t thumb[4]; } DrInput;
 #pragma pack(pop)
@@ -292,7 +321,7 @@ void sub_002444AC(void)
     if (port == 4)
         port = rank = 0;                /* not from the pad loop: player 1 */
     memset(&hs, 0, sizeof(hs));
-    rc = xbox_InputGetState(rank, &hs);
+    rc = dr_scripted_state(rank, &hs) ? 0 : xbox_InputGetState(rank, &hs);
     host = hs.s;
     if (!(shown_ports & 1u << port)) {
         shown_ports |= 1u << port;
