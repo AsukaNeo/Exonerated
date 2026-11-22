@@ -20,7 +20,7 @@ set "ROOT=%CD%"
 set "ASSETS=%ROOT%\game"
 set "TOOLKIT=%ROOT%\..\xboxrecomp"
 set "TOOLKIT_URL=https://github.com/sp00nznet/xboxrecomp.git"
-set "TOOLKIT_TAG=v0.16.0"
+set "TOOLKIT_TAG=v0.18.0"
 set "XBE_SHA1=34ef43c83ffa6860019edc4fc183241107a11ed2"
 set "GEN=%ROOT%\src\recomp\gen"
 set "RELIFT=0"
@@ -58,6 +58,10 @@ echo       Python: %PY%
 rem ---- [2/6] toolkit --------------------------------------------------------
 echo [2/6] Getting the xboxrecomp toolkit...
 if exist "%TOOLKIT%\CMakeLists.txt" (
+    rem A toolkit an older build.bat fetched is the wrong version for this patch.
+    set "HAVE_TAG="
+    for /f "usebackq delims=" %%t in (`git -C "%TOOLKIT%" describe --tags --abbrev^=0 2^>nul`) do set "HAVE_TAG=%%t"
+    if not "!HAVE_TAG!"=="%TOOLKIT_TAG%" goto :oldtoolkit
     echo       Using the existing toolkit at %TOOLKIT%
 ) else (
     git -c advice.detachedHead=false clone --quiet --branch %TOOLKIT_TAG% "%TOOLKIT_URL%" "%TOOLKIT%" 2>nul || goto :notoolkit
@@ -91,6 +95,8 @@ if "%RELIFT%"=="0" if exist "%GEN%\recomp_funcs.h" (
 )
 echo [4/6] Lifting the game code to C. This takes several minutes...
 pushd "%TOOLKIT%"
+rem The disassembler reads the XBE's layout from default_analysis.json beside it.
+%PY% -m tools.xbe_parser "%ASSETS%\default.xbe" --json "%ASSETS%\default_analysis.json" --quiet || goto :liftfail
 %PY% -m tools.disasm "%ASSETS%\default.xbe" --text-only --extra-sections D3DX,XGRPH,DSOUND,WMADECXM,WMADEC,WMVDEC,XNET,D3D,XPP,DOLBY --seed-functions "%ROOT%\seeds\seed_functions.json" >nul || goto :liftfail
 %PY% -m tools.func_id "%ASSETS%\default.xbe" >nul || goto :liftfail
 %PY% -m tools.abi_analysis "%ASSETS%\default.xbe" >nul || goto :liftfail
@@ -153,6 +159,12 @@ goto :fail
 echo.
 echo  Could not download the xboxrecomp toolkit from %TOOLKIT_URL%.
 echo  Check your internet connection and try again.
+goto :fail
+:oldtoolkit
+echo.
+echo  The toolkit at "%TOOLKIT%" is !HAVE_TAG!, from an older build; this
+echo  version of Exonerated needs %TOOLKIT_TAG%. Delete that folder and run
+echo  build.bat again to fetch the right one.
 goto :fail
 :nopatch
 echo.

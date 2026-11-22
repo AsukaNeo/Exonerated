@@ -75,6 +75,9 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
     ${XBOXRECOMP_DIR}/include
+    # recomp_types.h, which the lifted code includes: a fresh lift
+    # writes none, so a build from build.bat takes the toolkit's.
+    ${XBOXRECOMP_DIR}/templates/runtime
 )
 
 # Windows SDK libraries needed at link time

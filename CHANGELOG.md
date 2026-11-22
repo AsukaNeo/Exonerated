@@ -3,6 +3,23 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
+## Unreleased
+
+- **Toolkit moved to xboxrecomp v0.18.0**, with its fixes to how the game's
+  code is translated: CPU flags kept across calls, narrow constants read at
+  their real width, overflow and parity flags, the frame pointer across calls,
+  byte multiplies and divides that wrote the wrong registers, and conditional
+  jumps after an inline table that the translation used to drop.
+- **Game files read on any drive.** Reads the game asks to make unbuffered
+  failed on drives with 4096-byte sectors; they now go through Windows' cache.
+- **Skip intro movies** on the System tab: straight to the title screen,
+  without the logos and the intro. Off by default.
+- **Square stick** on the Controls tab: a modern pad's diagonals reach the
+  corners, the way the original Xbox pad's did. Off by default.
+- **Building from source works on a fresh copy again.** `build.bat` now writes
+  the file the disassembler needs and uses the toolkit's runtime header, and it
+  says so if the toolkit folder left by an older build is the wrong version.
+
 ## 1.0.0 (2026-11-05)
 
 The first full release.

@@ -87,13 +87,17 @@ frame_gen=off      ; blend or motion: fills a high refresh rate display with
 [input]
 rumble=1           ; 0 turns rumble off
 deadzone=0         ; extra stick dead zone, 0 to 32000
+square_stick=0     ; 1 stretches the stick's diagonals to the corners
+
+[game]
+skip_intros=0      ; 1 starts at the title screen, without the intro movies
 ```
 
 The environment variable for each one is its name in capitals with `RECOMP_`
 in front, for example `RECOMP_RENDER_SCALE=2`. A few have their own names: the
 renderer is `RECOMP_PB_BACKEND=d3d11` or `cpu`, `mode` is `RECOMP_DISPLAY_MODE`,
-`pause_on_focus_loss` is `RECOMP_FOCUS_PAUSE` and `deadzone` is
-`RECOMP_PAD_DEADZONE`.
+`pause_on_focus_loss` is `RECOMP_FOCUS_PAUSE`, `deadzone` is
+`RECOMP_PAD_DEADZONE` and `square_stick` is `RECOMP_PAD_SQUARE`.
 
 A few notes:
 

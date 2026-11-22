@@ -738,6 +738,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             return 1;
         }
     }
+    {
+        /* The logos and the two-part intro, for "Skip intro movies"
+         * ([game] skip_intros). The game goes straight on when one is
+         * missing, as it would on a disc that lacked it; the attract loop
+         * on the title screen and the Conquest movies still play. */
+        extern void xbox_PathSetIntroMovies(const char *names);
+        xbox_PathSetIntroMovies("ubi.wmv;southend.wmv;bdaintro.wmv;bdaintro2.wmv");
+        {
+            /* [game] skip_intros has to be known before the first logo. */
+            extern void xbox_FramebufferSettingsLoad(void);
+            xbox_FramebufferSettingsLoad();
+        }
+    }
     dr_launcher();
 
     /* Step 2: Initialize Xbox memory layout */

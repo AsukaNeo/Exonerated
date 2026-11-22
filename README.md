@@ -183,10 +183,14 @@ explaining what it does, and the mouse works too.
 
 ### Controls
 - **Rumble** and an extra **stick dead zone** for worn sticks.
+- **Square stick**: stretches a modern pad's diagonals to the corners, the way
+  the original Xbox pad reached them.
 
 ### System
 - **Pause in background** (off by default): the game and its sound stop while
   the window is in the background or minimised.
+- **Skip intro movies** (off by default): straight to the title screen,
+  without the logos and the intro.
 - **Take screenshot**, **Save settings** and **Exit to Windows**.
 
 Each tab has **Restore defaults**. The display changes wait for "Apply display
