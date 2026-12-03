@@ -59,7 +59,7 @@ It has to be built on a machine with the game, because the code is lifted
 from the game's own `default.xbe`, so there's no CI for it.
 
 ```bash
-py -3 tools/make_release.py --version 1.0.1
+py -3 tools/make_release.py --version 1.1.1
 ```
 
 The script won't run if either repo has uncommitted changes. `--allow-dirty`
@@ -90,6 +90,10 @@ and saves fall back to `%LOCALAPPDATA%\Exonerated`, where versions up to
   `recomp_manual.c` replaces its `XInputGetState` (`sub_002444AC`) and fills
   in the state from your real pad. The first connected pad is the first open
   game port, and so on.
+- DualShock 4 and DualSense pads are read through Windows HID by the
+  toolkit's `src/input/ds_hid.c` (in the patch), turned into XInput's shape
+  and counted after the XInput pads. Its thread logs
+  `[INPUT] PlayStation pad: ... connected` with the pad and USB or Bluetooth.
 - Every change in buttons or stick direction is logged as
   `[INPUT] port N -> game:`, which makes mapping problems easy to spot.
 

@@ -248,6 +248,21 @@ index 8ae9b20..b844d27 100644
      return NULL;
  }
  
+diff --git a/src/apu/apu_mmio_hook.c b/src/apu/apu_mmio_hook.c
+index aecce6a..a440424 100644
+--- a/src/apu/apu_mmio_hook.c
++++ b/src/apu/apu_mmio_hook.c
+@@ -103,7 +103,9 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
+      * a title that waits on one waits forever, and the only way to work out
+      * what it is waiting for is to see the register traffic that precedes the
+      * wait. */
+-    if (apu_env_on("RECOMP_APU_TRACE")) {
++    static int trace = -1;   /* read once: every APU register access comes through here */
++    if (trace < 0) trace = apu_env_on("RECOMP_APU_TRACE");
++    if (trace) {
+         static unsigned n;
+         if (n++ < 400) {
+             /* The value as well as the offset: finding which register carries
 diff --git a/src/apu/apu_shim.h b/src/apu/apu_shim.h
 index 3a3996f..115f6fe 100644
 --- a/src/apu/apu_shim.h
@@ -392,26 +407,28 @@ index c366f49..a1061fb 100644
                                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
  
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
-index e725646..037f948 100644
+index e725646..95400c9 100644
 --- a/src/apu/apu_xaudio2.c
 +++ b/src/apu/apu_xaudio2.c
-@@ -66,6 +66,7 @@ static unsigned  g_xa2_underruns;
+@@ -66,6 +66,8 @@ static unsigned  g_xa2_underruns;
  static int       g_xa2_dry;
  static ULONGLONG g_xa2_underrun_logged;
  static int                     g_xa2_initialized = 0;
 +static float                   g_xa2_volume = 1.0f;  /* xa2_set_volume */
++static float                   g_xa2_gain = 1.0f;    /* xa2_set_gain */
  static int                     g_xa2_frames_written = 0;
  
  int xa2_init(void)
-@@ -101,6 +102,7 @@ int xa2_init(void)
+@@ -101,6 +103,8 @@ int xa2_init(void)
          fprintf(stderr, "[XA2] CreateMasteringVoice failed: 0x%08lX\n", hr);
          goto fail;
      }
-+    g_xa2_master->lpVtbl->SetVolume(g_xa2_master, g_xa2_volume, XAUDIO2_COMMIT_NOW);
++    g_xa2_master->lpVtbl->SetVolume(g_xa2_master, g_xa2_volume * g_xa2_gain,
++                                    XAUDIO2_COMMIT_NOW);
  
      wfx.wFormatTag      = WAVE_FORMAT_PCM;
      wfx.nChannels       = XA2_CHANNELS;
-@@ -167,6 +169,16 @@ int xa2_is_active(void)
+@@ -167,6 +171,27 @@ int xa2_is_active(void)
      return g_xa2_initialized;
  }
  
@@ -422,7 +439,18 @@ index e725646..037f948 100644
 +{
 +    g_xa2_volume = volume;
 +    if (g_xa2_master)
-+        g_xa2_master->lpVtbl->SetVolume(g_xa2_master, volume, XAUDIO2_COMMIT_NOW);
++        g_xa2_master->lpVtbl->SetVolume(g_xa2_master, g_xa2_volume * g_xa2_gain,
++                                        XAUDIO2_COMMIT_NOW);
++}
++
++/* The player's master volume, 0 to 1, as an amplitude; it multiplies the
++ * pause volume above rather than replacing it (src/video/fb_present.c). */
++void xa2_set_gain(float gain)
++{
++    g_xa2_gain = gain;
++    if (g_xa2_master)
++        g_xa2_master->lpVtbl->SetVolume(g_xa2_master, g_xa2_volume * g_xa2_gain,
++                                        XAUDIO2_COMMIT_NOW);
 +}
 +
  /* Hand mixed samples to XAudio2. Called from the APU frame thread with one
@@ -942,11 +970,567 @@ index 0000000..17829bd
 +
 +#endif
 \ No newline at end of file
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index ae6228d..7cc0e0e 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -15,6 +15,8 @@ target_link_libraries(xbox_input PUBLIC xbox_input_map)
+ if(WIN32)
+     # Mouse+keyboard pad (RECOMP_MKB) reads Win32 raw input.
+     target_sources(xbox_input PRIVATE mkb_input.c)
++    # DualShock 4 and DualSense pads read through HID.
++    target_sources(xbox_input PRIVATE ds_hid.c)
+     # mingw-w64's libxinput.a imports XINPUT1_3.dll, the DirectX June 2010
+     # redistributable: stock Windows 10/11 lacks it and the exe dies with
+     # 0xC0000135 before main. Proton ships it, so only native Windows shows
+@@ -22,7 +24,7 @@ if(WIN32)
+     # xinput.lib already imports 1_4 and the SDK has no xinput1_4.lib, so
+     # MSVC keeps the plain name. tests/input_xinput_imports checks the result.
+     target_link_libraries(xbox_input PUBLIC platform
+-        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>)
++        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput> hid setupapi)
+ else()
+     find_package(SDL2 REQUIRED)
+     # The SDL window's key and focus events into that table.
+diff --git a/src/input/ds_hid.c b/src/input/ds_hid.c
+new file mode 100644
+index 0000000..9a78f1c
+--- /dev/null
++++ b/src/input/ds_hid.c
+@@ -0,0 +1,502 @@
++/**
++ * PlayStation pads read straight through Windows HID
++ *
++ * XInput only sees Xbox-style pads, so a DualShock 4 or DualSense with no
++ * Steam Input or DS4Windows in between is invisible to it. This reads them
++ * as HID devices, over USB or Bluetooth, and hands their state on in
++ * XInput's shape; xinput_device.c puts them after the XInput pads.
++ *
++ * One thread does the work: every two seconds it looks for pads (Sony's
++ * vendor ID, a known product ID, a game pad collection), keeps a read
++ * outstanding on each, turns each input report into an XINPUT_STATE, and
++ * writes rumble when the game asks for a new strength. The callers only
++ * copy the last state under a lock, so a poll never waits on a device.
++ *
++ * Input reports (the byte after the report ID is the left stick's X):
++ *
++ *   DualShock 4, USB 0x01 and Bluetooth's short 0x01, and DualSense over
++ *   Bluetooth's short 0x01:
++ *     LX LY RX RY, hat+face, shoulders+Share/Options+L3/R3, PS+pad, L2 R2
++ *   DualShock 4, Bluetooth 0x11: the same, two bytes later
++ *   DualSense, USB 0x01 and Bluetooth 0x31 (one byte later):
++ *     LX LY RX RY, L2 R2, counter, hat+face, shoulders+..., PS+pad+mute
++ *
++ *   hat: 0 up, then clockwise in eighths to 7 up-left; 8 is centred.
++ *   face: 0x10 Square, 0x20 Cross, 0x40 Circle, 0x80 Triangle.
++ *   shoulders: 0x01 L1, 0x02 R1, 0x10 Share/Create, 0x20 Options,
++ *              0x40 L3, 0x80 R3.  PS byte: 0x01 PS, 0x02 touchpad click.
++ *   Sticks are 0..255 with 128 at rest and Y growing downwards.
++ *
++ * Rumble (left = the big, low motor; right = the small, high one):
++ *
++ *   DualShock 4, USB 0x05: flags (0x01 = motors), -, -, right, left
++ *   DualShock 4, Bluetooth 0x11 (78 bytes): 0xC0, -, flags, -, -, right, left
++ *   DualSense, USB 0x02: valid0 (0x01|0x02 = motors), valid1, right, left
++ *   DualSense, Bluetooth 0x31 (78 bytes): seq<<4, 0x10, then as USB
++ *   Bluetooth reports end in a CRC-32 of 0xA2 followed by the report.
++ *
++ * Mapping: Cross A, Circle B, Square X, Triangle Y, L1/R1 the shoulders,
++ * L2/R2 the triggers, Share or Create Back, Options Start, and the PS
++ * button Back+Start (which opens the settings menu, as on an Xbox pad). */
++
++#if defined(_WIN32)
++
++#include "ds_hid.h"
++
++#include <windows.h>
++#include <setupapi.h>
++#include <hidsdi.h>
++#include <hidpi.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++#pragma comment(lib, "hid.lib")
++#pragma comment(lib, "setupapi.lib")
++
++#define DS_VID      0x054C
++#define DS_SCAN_MS  2000
++#define DS_BUF      600     /* more than any input report (547) */
++
++enum { KIND_DS4 = 1, KIND_DS5 };
++
++typedef struct {
++    HANDLE     h;
++    WCHAR      path[260];
++    int        kind;            /* KIND_DS4 or KIND_DS5 */
++    int        bt;              /* over Bluetooth */
++    int        can_write;
++    USHORT     in_len, out_len;
++    OVERLAPPED rov;
++    BYTE       rbuf[DS_BUF];
++    int        centred;         /* has reported sticks at rest at least once */
++    int        live;            /* has a state worth reading */
++    XINPUT_STATE st;
++    BYTE       want_l, want_r;  /* rumble asked for */
++    BYTE       sent_l, sent_r;  /* rumble last written */
++    int        sent_any;
++    BYTE       seq;             /* DualSense Bluetooth output sequence */
++} ds_pad;
++
++/* Pointers, so dropping one pad never moves another's pending read. */
++static ds_pad         *s_pads[DS_MAX];
++static int             s_npads;
++static CRITICAL_SECTION s_lock;
++static HANDLE          s_wake;
++static volatile LONG   s_started;
++
++/* ---- report parsing ----------------------------------------------------- */
++
++static SHORT axis(BYTE v, int flip)
++{
++    int x = (int)v - 128;               /* -128..127 */
++    x = x < 0 ? x * 256 : x * 32767 / 127;
++    if (flip)
++        x = -x - 1;                     /* Y down -> XInput's Y up */
++    if (x > 32767) x = 32767;
++    if (x < -32768) x = -32768;
++    return (SHORT)x;
++}
++
++static WORD hat_bits(BYTE hat)
++{
++    static const WORD bits[8] = {
++        XINPUT_GAMEPAD_DPAD_UP,
++        XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_RIGHT,
++        XINPUT_GAMEPAD_DPAD_RIGHT,
++        XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_RIGHT,
++        XINPUT_GAMEPAD_DPAD_DOWN,
++        XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_LEFT,
++        XINPUT_GAMEPAD_DPAD_LEFT,
++        XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_LEFT,
++    };
++    return hat < 8 ? bits[hat] : 0;
++}
++
++/* One input report into p->st; 0 if it isn't one we read. */
++static int parse_report(ds_pad *p, const BYTE *r, DWORD n)
++{
++    const BYTE *s;
++    BYTE b0, b1, b2, l2, r2;
++    int ds5_layout;
++    XINPUT_GAMEPAD g;
++
++    if (r[0] == 0x01) {
++        s = r + 1;
++        ds5_layout = p->kind == KIND_DS5 && !p->bt;
++    } else if (r[0] == 0x11 && p->kind == KIND_DS4) {
++        s = r + 3;
++        ds5_layout = 0;
++    } else if (r[0] == 0x31 && p->kind == KIND_DS5) {
++        s = r + 2;
++        ds5_layout = 1;
++    } else {
++        return 0;
++    }
++    if ((DWORD)(s - r) + 10 > n)
++        return 0;
++    if (ds5_layout) {
++        l2 = s[4]; r2 = s[5]; b0 = s[7]; b1 = s[8]; b2 = s[9];
++    } else {
++        b0 = s[4]; b1 = s[5]; b2 = s[6]; l2 = s[7]; r2 = s[8];
++    }
++
++    /* The wireless adapter with no pad paired sends zeros (both sticks hard
++     * up-left, the hat pressed up). A real pad starts at rest, so nothing
++     * counts until the sticks have been seen near the centre once. */
++    if (!p->centred) {
++        int i, ok = 1;
++        for (i = 0; i < 4; i++)
++            ok &= s[i] > 64 && s[i] < 192;
++        if (!ok)
++            return 0;
++        p->centred = 1;
++    }
++
++    memset(&g, 0, sizeof g);
++    g.wButtons = hat_bits(b0 & 0x0F);
++    if (b0 & 0x10) g.wButtons |= XINPUT_GAMEPAD_X;
++    if (b0 & 0x20) g.wButtons |= XINPUT_GAMEPAD_A;
++    if (b0 & 0x40) g.wButtons |= XINPUT_GAMEPAD_B;
++    if (b0 & 0x80) g.wButtons |= XINPUT_GAMEPAD_Y;
++    if (b1 & 0x01) g.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
++    if (b1 & 0x02) g.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
++    if (b1 & 0x10) g.wButtons |= XINPUT_GAMEPAD_BACK;
++    if (b1 & 0x20) g.wButtons |= XINPUT_GAMEPAD_START;
++    if (b1 & 0x40) g.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
++    if (b1 & 0x80) g.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
++    if (b2 & 0x01) g.wButtons |= XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
++    if (b2 & 0x02) g.wButtons |= XINPUT_GAMEPAD_BACK;
++    g.bLeftTrigger = l2;
++    g.bRightTrigger = r2;
++    g.sThumbLX = axis(s[0], 0);
++    g.sThumbLY = axis(s[1], 1);
++    g.sThumbRX = axis(s[2], 0);
++    g.sThumbRY = axis(s[3], 1);
++
++    EnterCriticalSection(&s_lock);
++    if (memcmp(&g, &p->st.Gamepad, sizeof g) || !p->live) {
++        p->st.Gamepad = g;
++        p->st.dwPacketNumber++;
++    }
++    p->live = 1;
++    LeaveCriticalSection(&s_lock);
++    return 1;
++}
++
++/* ---- rumble ------------------------------------------------------------- */
++
++static DWORD crc32_bt(const BYTE *d, size_t n)
++{
++    DWORD c = 0xFFFFFFFFu;
++    BYTE first = 0xA2;                  /* the Bluetooth HID output header */
++    size_t i;
++    int k;
++
++    for (i = 0; i <= n; i++) {
++        c ^= i ? d[i - 1] : first;
++        for (k = 0; k < 8; k++)
++            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
++    }
++    return ~c;
++}
++
++static void write_rumble(ds_pad *p, BYTE l, BYTE r)
++{
++    BYTE buf[DS_BUF];
++    OVERLAPPED wov;
++    DWORD done = 0, len = p->out_len;
++    BOOL ok;
++
++    if (!p->can_write || !len || len > sizeof buf)
++        return;
++    memset(buf, 0, sizeof buf);
++    if (p->kind == KIND_DS4 && !p->bt) {
++        buf[0] = 0x05; buf[1] = 0x01; buf[4] = r; buf[5] = l;
++    } else if (p->kind == KIND_DS4) {
++        if (len < 78) return;
++        buf[0] = 0x11; buf[1] = 0xC0; buf[3] = 0x01; buf[6] = r; buf[7] = l;
++    } else if (!p->bt) {
++        buf[0] = 0x02; buf[1] = 0x03; buf[3] = r; buf[4] = l;
++        buf[1 + 38] = 0x04;             /* newer firmware's rumble flag */
++    } else {
++        if (len < 78) return;
++        buf[0] = 0x31; buf[1] = (BYTE)(p->seq++ << 4); buf[2] = 0x10;
++        buf[3] = 0x03; buf[5] = r; buf[6] = l;
++        buf[3 + 38] = 0x04;
++    }
++    if (p->bt) {
++        DWORD crc = crc32_bt(buf, 74);
++        buf[74] = (BYTE)crc; buf[75] = (BYTE)(crc >> 8);
++        buf[76] = (BYTE)(crc >> 16); buf[77] = (BYTE)(crc >> 24);
++    }
++
++    memset(&wov, 0, sizeof wov);
++    wov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (!wov.hEvent)
++        return;
++    ok = WriteFile(p->h, buf, len, NULL, &wov);
++    if (!ok && GetLastError() == ERROR_IO_PENDING) {
++        if (WaitForSingleObject(wov.hEvent, 100) != WAIT_OBJECT_0)
++            CancelIoEx(p->h, &wov);
++        ok = GetOverlappedResult(p->h, &wov, &done, TRUE);
++    }
++    CloseHandle(wov.hEvent);
++    if (!ok) {
++        fprintf(stderr, "[INPUT] PlayStation pad: rumble write failed (%lu)\n",
++                GetLastError());
++        fflush(stderr);
++        p->can_write = 0;               /* don't try every frame */
++    }
++}
++
++/* ---- finding pads ------------------------------------------------------- */
++
++static int kind_of(USHORT vid, USHORT pid)
++{
++    if (vid != DS_VID)
++        return 0;
++    switch (pid) {
++    case 0x05C4: case 0x09CC: case 0x0BA0:  return KIND_DS4;   /* + the USB adapter */
++    case 0x0CE6: case 0x0DF2:               return KIND_DS5;   /* DualSense, Edge */
++    }
++    return 0;
++}
++
++static int is_open(const WCHAR *path)
++{
++    int i;
++    for (i = 0; i < s_npads; i++)
++        if (!_wcsicmp(s_pads[i]->path, path))
++            return 1;
++    return 0;
++}
++
++static void start_read(ds_pad *p)
++{
++    ResetEvent(p->rov.hEvent);
++    if (!ReadFile(p->h, p->rbuf, p->in_len, NULL, &p->rov)
++        && GetLastError() != ERROR_IO_PENDING)
++        p->live = -1;                   /* gone; closed by the loop */
++}
++
++static void try_open(const WCHAR *path)
++{
++    HIDD_ATTRIBUTES attr;
++    PHIDP_PREPARSED_DATA pre;
++    HIDP_CAPS caps;
++    HANDLE h;
++    ds_pad *p;
++    int kind, can_write = 1;
++    static int warned;
++
++    h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
++                    FILE_FLAG_OVERLAPPED, NULL);
++    if (h == INVALID_HANDLE_VALUE) {
++        can_write = 0;
++        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                        NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
++    }
++    if (h == INVALID_HANDLE_VALUE) {
++        if (!warned++) {
++            fprintf(stderr, "[INPUT] PlayStation pad found but can't be opened "
++                    "(%lu); another program may hold it\n", GetLastError());
++            fflush(stderr);
++        }
++        return;
++    }
++    attr.Size = sizeof attr;
++    if (!HidD_GetAttributes(h, &attr) || !(kind = kind_of(attr.VendorID, attr.ProductID))
++        || !HidD_GetPreparsedData(h, &pre)) {
++        CloseHandle(h);
++        return;
++    }
++    if (HidP_GetCaps(pre, &caps) != HIDP_STATUS_SUCCESS
++        || caps.UsagePage != 0x01 || caps.Usage != 0x05
++        || caps.InputReportByteLength < 10 || caps.InputReportByteLength > DS_BUF) {
++        HidD_FreePreparsedData(pre);
++        CloseHandle(h);
++        return;
++    }
++    HidD_FreePreparsedData(pre);
++
++    p = (ds_pad *)calloc(1, sizeof *p);
++    if (!p) {
++        CloseHandle(h);
++        return;
++    }
++    p->h = h;
++    wcsncpy_s(p->path, 260, path, _TRUNCATE);
++    p->kind = kind;
++    p->bt = caps.InputReportByteLength != 64;   /* USB's report is 64 bytes */
++    p->can_write = can_write;
++    p->in_len = caps.InputReportByteLength;
++    p->out_len = caps.OutputReportByteLength;
++    p->rov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
++    if (!p->rov.hEvent) {
++        CloseHandle(h);
++        free(p);
++        return;
++    }
++    EnterCriticalSection(&s_lock);
++    s_pads[s_npads++] = p;
++    LeaveCriticalSection(&s_lock);
++    fprintf(stderr, "[INPUT] PlayStation pad: %s over %s connected%s\n",
++            kind == KIND_DS4 ? "DualShock 4" : "DualSense",
++            p->bt ? "Bluetooth" : "USB", can_write ? "" : " (no rumble)");
++    fflush(stderr);
++    start_read(p);
++}
++
++static void scan(void)
++{
++    GUID guid;
++    HDEVINFO set;
++    SP_DEVICE_INTERFACE_DATA ifd;
++    DWORD i, need;
++    union { SP_DEVICE_INTERFACE_DETAIL_DATA_W d; BYTE b[sizeof(DWORD) + 600]; } det;
++
++    if (s_npads >= DS_MAX)
++        return;
++    HidD_GetHidGuid(&guid);
++    set = SetupDiGetClassDevsW(&guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
++    if (set == INVALID_HANDLE_VALUE)
++        return;
++    ifd.cbSize = sizeof ifd;
++    for (i = 0; s_npads < DS_MAX
++                && SetupDiEnumDeviceInterfaces(set, NULL, &guid, i, &ifd); i++) {
++        det.d.cbSize = sizeof det.d;
++        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, &det.d, sizeof det, &need, NULL))
++            continue;
++        /* The path carries the vendor ID (vid_054c, or vid&0002054c over
++         * Bluetooth): only Sony's devices are opened at all. */
++        if (!wcsstr(det.d.DevicePath, L"054c") && !wcsstr(det.d.DevicePath, L"054C"))
++            continue;
++        if (!is_open(det.d.DevicePath))
++            try_open(det.d.DevicePath);
++    }
++    SetupDiDestroyDeviceInfoList(set);
++}
++
++static void close_pad(int i)
++{
++    ds_pad *p = s_pads[i];
++    DWORD got;
++
++    CancelIoEx(p->h, NULL);
++    GetOverlappedResult(p->h, &p->rov, &got, TRUE);   /* the read is over */
++    CloseHandle(p->h);
++    CloseHandle(p->rov.hEvent);
++    fprintf(stderr, "[INPUT] PlayStation pad: %s disconnected\n",
++            p->kind == KIND_DS4 ? "DualShock 4" : "DualSense");
++    fflush(stderr);
++    EnterCriticalSection(&s_lock);
++    memmove(&s_pads[i], &s_pads[i + 1], (size_t)(s_npads - i - 1) * sizeof s_pads[0]);
++    s_npads--;
++    LeaveCriticalSection(&s_lock);
++    free(p);
++}
++
++/* ---- the thread --------------------------------------------------------- */
++
++static DWORD WINAPI ds_thread(LPVOID arg)
++{
++    DWORD last_scan = 0;
++    (void)arg;
++
++    for (;;) {
++        HANDLE wait[DS_MAX + 1];
++        DWORD n = 0, now = GetTickCount(), got;
++        int i;
++
++        if (!last_scan || now - last_scan >= DS_SCAN_MS) {
++            scan();
++            last_scan = now ? now : 1;
++        }
++        wait[n++] = s_wake;
++        for (i = 0; i < s_npads; i++)
++            wait[n++] = s_pads[i]->rov.hEvent;
++        WaitForMultipleObjects(n, wait, FALSE, DS_SCAN_MS);
++
++        for (i = 0; i < s_npads; i++) {
++            ds_pad *p = s_pads[i];
++            BYTE l, r;
++
++            if (p->live >= 0 && GetOverlappedResult(p->h, &p->rov, &got, FALSE)) {
++                parse_report(p, p->rbuf, got);
++                start_read(p);
++            } else if (p->live < 0 || GetLastError() != ERROR_IO_INCOMPLETE) {
++                close_pad(i--);
++                continue;
++            }
++            EnterCriticalSection(&s_lock);
++            l = p->want_l; r = p->want_r;
++            LeaveCriticalSection(&s_lock);
++            if (!p->sent_any || l != p->sent_l || r != p->sent_r) {
++                if (p->sent_any || l || r)
++                    write_rumble(p, l, r);
++                p->sent_l = l; p->sent_r = r; p->sent_any = 1;
++            }
++        }
++    }
++}
++
++static void ds_start(void)
++{
++    HANDLE t;
++
++    if (InterlockedCompareExchange(&s_started, 1, 0) != 0)
++        return;
++    InitializeCriticalSection(&s_lock);
++    s_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
++    t = CreateThread(NULL, 0, ds_thread, NULL, 0, NULL);
++    if (t) {
++        SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
++        CloseHandle(t);
++    }
++    InterlockedExchange(&s_started, 2);
++}
++
++/* ---- the callers' side -------------------------------------------------- */
++
++int ds_hid_get(int index, XINPUT_STATE *st)
++{
++    int ok = 0, i, n = 0;
++
++    if (s_started != 2) {
++        ds_start();
++        return 0;                       /* first reports come in shortly */
++    }
++    EnterCriticalSection(&s_lock);
++    for (i = 0; i < s_npads; i++) {
++        if (s_pads[i]->live > 0 && n++ == index) {
++            *st = s_pads[i]->st;
++            ok = 1;
++            break;
++        }
++    }
++    LeaveCriticalSection(&s_lock);
++    return ok;
++}
++
++void ds_hid_rumble(int index, WORD left, WORD right)
++{
++    int i, n = 0;
++
++    if (s_started != 2)
++        return;
++    EnterCriticalSection(&s_lock);
++    for (i = 0; i < s_npads; i++) {
++        if (s_pads[i]->live > 0 && n++ == index) {
++            s_pads[i]->want_l = (BYTE)(left >> 8);
++            s_pads[i]->want_r = (BYTE)(right >> 8);
++            break;
++        }
++    }
++    LeaveCriticalSection(&s_lock);
++    SetEvent(s_wake);
++}
++
++#endif /* _WIN32 */
+diff --git a/src/input/ds_hid.h b/src/input/ds_hid.h
+new file mode 100644
+index 0000000..075a317
+--- /dev/null
++++ b/src/input/ds_hid.h
+@@ -0,0 +1,20 @@
++/**
++ * DualShock 4 and DualSense pads read through Windows HID (ds_hid.c).
++ * Windows only; xinput_device.c counts them after the XInput pads.
++ */
++#ifndef DS_HID_H
++#define DS_HID_H
++
++#include <windows.h>
++#include <xinput.h>
++
++#define DS_MAX 4
++
++/* The index-th connected PlayStation pad's state, in XInput's shape;
++ * 0 if there is no such pad. The first call starts the reader. */
++int  ds_hid_get(int index, XINPUT_STATE *st);
++
++/* Rumble for that pad, XInput's motor speeds (left is the big motor). */
++void ds_hid_rumble(int index, WORD left, WORD right);
++
++#endif
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..ef8f662 100644
+index 5175387..f88aee6 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
-@@ -13,6 +13,8 @@
+@@ -13,8 +13,14 @@
  #include "xinput_xbox.h"
  #include "keyboard.h"
  #include "mkb_input.h"
@@ -954,8 +1538,14 @@ index 5175387..ef8f662 100644
 +#include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
++#if !defined(_WIN32)
++#include <strings.h>
++#define _stricmp strcasecmp
++#endif
  
-@@ -48,6 +50,18 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+ /* Merge the keyboard on top of a pad on port 0 rather than only standing in
+  * for a missing one.
+@@ -48,38 +54,205 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
      pState->dwPacketNumber = kb.dwPacketNumber;
  }
  
@@ -969,12 +1559,44 @@ index 5175387..ef8f662 100644
 +static volatile int s_rumble_on = 1;
 +static volatile int s_dz = -1;
 +
++/* PlayStation pads through HID (ds_hid.c, Windows only): XBOX_PS_OFF,
++ * XBOX_PS_ON, or XBOX_PS_AUTO, used only while no XInput pad is connected
++ * -- Steam Input and DS4Windows show the same pad as an XInput one, and
++ * reading both would make one pad two players. -1 until read from
++ * RECOMP_PAD_PLAYSTATION or set by the overlay. s_port_ps: the port's last
++ * read came from one, for the overlay's button names. */
++static volatile int s_ps_mode = -1;
++static volatile int s_port_ps[XBOX_MAX_CONTROLLERS];
++
++static int ps_mode(void)
++{
++    if (s_ps_mode < 0) {
++        const char *v = getenv("RECOMP_PAD_PLAYSTATION");
++        s_ps_mode = !v || !*v ? XBOX_PS_AUTO
++                    : !_stricmp(v, "on") || !strcmp(v, "1") ? XBOX_PS_ON
++                    : !_stricmp(v, "off") || !strcmp(v, "0") ? XBOX_PS_OFF
++                    : XBOX_PS_AUTO;
++    }
++    return s_ps_mode;
++}
++
 +static DWORD input_get_state_raw(DWORD dwPort, XBOX_INPUT_STATE *pState);
 +
  /* ======================================================================== */
  #if defined(_WIN32)
  /* ====================  XInput backend  ================================== */
-@@ -62,16 +76,137 @@ static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
+ /* ======================================================================== */
+ 
+ #include <xinput.h>
++#include "ds_hid.h"
+ #pragma comment(lib, "xinput.lib")
+ 
++/* Host slots from here on are PlayStation pads, ds_hid.c's index + this. */
++#define DS_SLOT0 XUSER_MAX_COUNT
++
+ static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS] = { FALSE };
+ static DWORD g_last_packet[XBOX_MAX_CONTROLLERS] = { 0 };
+ 
  /* The keyboard on port 0 (RECOMP_KEYBOARD=1) comes from keyboard.c, shared
   * with the SDL backend; the GDI window in fb_present.c records the keys. */
  
@@ -1033,10 +1655,16 @@ index 5175387..ef8f662 100644
 +static int host_pad(DWORD dwPort, XINPUT_STATE *st)
 +{
 +    DWORD slot, n = 0;
++    int i, ps = ps_mode();
 +
 +    for (slot = 0; slot < XUSER_MAX_COUNT; slot++)
 +        if (slot_read(slot, st) && n++ == dwPort)
 +            return (int)slot;
++    if (ps == XBOX_PS_OFF || (ps == XBOX_PS_AUTO && n))
++        return -1;
++    for (i = 0; i < DS_MAX; i++)
++        if (ds_hid_get(i, st) && n++ == dwPort)
++            return DS_SLOT0 + i;
 +    return -1;
 +}
 +
@@ -1118,17 +1746,19 @@ index 5175387..ef8f662 100644
  {
      XINPUT_STATE xi_state;
      DWORD result;
-@@ -79,7 +214,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
++    int slot;
+ 
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
          return ERROR_DEVICE_NOT_CONNECTED;
  
 -    result = XInputGetState(dwPort, &xi_state);
-+    result = host_pad(dwPort, &xi_state) >= 0 ? ERROR_SUCCESS
-+                                              : ERROR_DEVICE_NOT_CONNECTED;
++    slot = host_pad(dwPort, &xi_state);
++    result = slot >= 0 ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
++    s_port_ps[dwPort] = slot >= DS_SLOT0;
      if (result != ERROR_SUCCESS) {
          g_controller_connected[dwPort] = FALSE;
          if (dwPort == 0) {
-@@ -111,9 +247,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -111,9 +284,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
          (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_X) ? 255 : 0;
      pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
          (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_Y) ? 255 : 0;
@@ -1140,7 +1770,7 @@ index 5175387..ef8f662 100644
          (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 255 : 0;
      pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = xi_state.Gamepad.bLeftTrigger;
      pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = xi_state.Gamepad.bRightTrigger;
-@@ -122,6 +258,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -122,6 +295,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      pState->Gamepad.sThumbLY = xi_state.Gamepad.sThumbLY;
      pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
      pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
@@ -1151,7 +1781,7 @@ index 5175387..ef8f662 100644
  
      if (dwPort == 0)
          keyboard_merge(pState);
-@@ -137,13 +277,17 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -137,13 +314,21 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
  DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
  {
      XINPUT_VIBRATION xi_vib;
@@ -1168,11 +1798,15 @@ index 5175387..ef8f662 100644
 -    return XInputSetState(dwPort, &xi_vib);
 +    xi_vib.wLeftMotorSpeed = s_rumble_on ? pVibration->wLeftMotorSpeed : 0;
 +    xi_vib.wRightMotorSpeed = s_rumble_on ? pVibration->wRightMotorSpeed : 0;
++    if (slot >= DS_SLOT0) {
++        ds_hid_rumble(slot - DS_SLOT0, xi_vib.wLeftMotorSpeed, xi_vib.wRightMotorSpeed);
++        return ERROR_SUCCESS;
++    }
 +    return XInputSetState((DWORD)slot, &xi_vib);
  }
  
  BOOL xbox_InputIsConnected(DWORD dwPort)
-@@ -160,7 +304,13 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -160,7 +345,20 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -1182,12 +1816,19 @@ index 5175387..ef8f662 100644
 +        int slot = host_pad(dwPort, &st);
 +        if (slot < 0)
 +            return ERROR_DEVICE_NOT_CONNECTED;
-+        result = XInputGetCapabilities((DWORD)slot, dwFlags, &xi_caps);
++        if (slot >= DS_SLOT0) {         /* a PlayStation pad: a plain game pad */
++            memset(&xi_caps, 0, sizeof xi_caps);
++            xi_caps.Type = XINPUT_DEVTYPE_GAMEPAD;
++            xi_caps.SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
++            result = ERROR_SUCCESS;
++        } else {
++            result = XInputGetCapabilities((DWORD)slot, dwFlags, &xi_caps);
++        }
 +    }
      if (result != ERROR_SUCCESS) return result;
  
      memset(pCaps, 0, sizeof(XBOX_INPUT_CAPABILITIES));
-@@ -290,7 +440,7 @@ void xbox_InputInit(void)
+@@ -290,7 +488,7 @@ void xbox_InputInit(void)
      SDL_UnlockJoysticks();
  }
  
@@ -1196,7 +1837,7 @@ index 5175387..ef8f662 100644
  {
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
          return ERROR_DEVICE_NOT_CONNECTED;
-@@ -368,8 +518,9 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -368,8 +566,9 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
  
      /* SDL rumble needs a duration; refresh for ~1s on each call (the game
       * polls vibration continuously). */
@@ -1208,10 +1849,25 @@ index 5175387..ef8f662 100644
      SDL_UnlockJoysticks();
      return ERROR_SUCCESS;
  }
-@@ -409,3 +560,78 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -409,3 +608,93 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  }
  
  #endif /* _WIN32 */
++
++void xbox_InputSetPlayStation(int mode)
++{
++    s_ps_mode = mode == XBOX_PS_OFF || mode == XBOX_PS_ON ? mode : XBOX_PS_AUTO;
++}
++
++int xbox_InputGetPlayStation(void)
++{
++    return ps_mode();
++}
++
++int xbox_InputPortIsPlayStation(DWORD dwPort)
++{
++    return dwPort < XBOX_MAX_CONTROLLERS && s_port_ps[dwPort];
++}
 +
 +/* ---- both backends ------------------------------------------------------ */
 +
@@ -1288,10 +1944,10 @@ index 5175387..ef8f662 100644
 +    return s_dz < 0 ? 0 : s_dz;
 +}
 diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
-index 260fa3f..2401b26 100644
+index 260fa3f..baf6973 100644
 --- a/src/input/xinput_xbox.h
 +++ b/src/input/xinput_xbox.h
-@@ -109,6 +109,22 @@ BOOL xbox_InputIsConnected(DWORD dwPort);
+@@ -109,6 +109,30 @@ BOOL xbox_InputIsConnected(DWORD dwPort);
   */
  DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps);
  
@@ -1311,6 +1967,14 @@ index 260fa3f..2401b26 100644
 + * Duke (RECOMP_PAD_SQUARE, [input] square_stick). */
 +void  xbox_InputSetSquareStick(int on);
 +int   xbox_InputGetSquareStick(void);
++/* DualShock 4 and DualSense pads read through HID (src/input/ds_hid.c,
++ * Windows only; SDL reads them itself): off, on, or auto, only while no
++ * XInput pad is connected (RECOMP_PAD_PLAYSTATION, [input] playstation).
++ * PortIsPlayStation: the port's last read came from one. */
++enum { XBOX_PS_OFF, XBOX_PS_ON, XBOX_PS_AUTO };
++void  xbox_InputSetPlayStation(int mode);
++int   xbox_InputGetPlayStation(void);
++int   xbox_InputPortIsPlayStation(DWORD dwPort);
  #if !defined(_WIN32)
  /* The POSIX SDL presenter owns event pumping while its main-thread window is
   * active, and keeps SDL alive at shutdown while controller handles are open. */
@@ -3025,7 +3689,7 @@ index b6e73e0..ab63741 100644
 +    fprintf(stderr, "\n"); fflush(stderr);
 +}
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
-index e9d974c..52b59aa 100644
+index e9d974c..e498680 100644
 --- a/src/kernel/kernel_file.c
 +++ b/src/kernel/kernel_file.c
 @@ -403,8 +403,13 @@ NTSTATUS __stdcall xbox_NtCreateFile(
@@ -3044,6 +3708,57 @@ index e9d974c..52b59aa 100644
          if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
              flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
          DWORD access = xbox_access_to_win32(DesiredAccess);
+@@ -872,19 +877,23 @@ typedef struct {
+     HANDLE file_handle;
+     HANDLE find_handle;
+     BOOL   first_done;
++    ULONGLONG last_use;          /* s_dir_clock when last looked up */
+     WIN32_FIND_DATAW find_data;
+ } DIR_CONTEXT;
+ 
+ static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
+ static CRITICAL_SECTION s_dir_cs;
+ static BOOL s_dir_cs_init = FALSE;
++static ULONGLONG s_dir_clock;
+ 
+ static DIR_CONTEXT* find_or_create_dir_context(HANDLE FileHandle, BOOL create)
+ {
++    int oldest = 0;
+     if (!s_dir_cs_init) { InitializeCriticalSection(&s_dir_cs); s_dir_cs_init = TRUE; }
+     EnterCriticalSection(&s_dir_cs);
+     for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
+         if (s_dir_contexts[i].file_handle == FileHandle && s_dir_contexts[i].find_handle != NULL) {
++            s_dir_contexts[i].last_use = ++s_dir_clock;
+             LeaveCriticalSection(&s_dir_cs);
+             return &s_dir_contexts[i];
+         }
+@@ -894,12 +903,25 @@ static DIR_CONTEXT* find_or_create_dir_context(HANDLE FileHandle, BOOL create)
+         if (s_dir_contexts[i].find_handle == NULL) {
+             s_dir_contexts[i].file_handle = FileHandle;
+             s_dir_contexts[i].first_done = FALSE;
++            s_dir_contexts[i].last_use = ++s_dir_clock;
+             LeaveCriticalSection(&s_dir_cs);
+             return &s_dir_contexts[i];
+         }
++        if (s_dir_contexts[i].last_use < s_dir_contexts[oldest].last_use)
++            oldest = i;
+     }
++    /* Full: a title that abandons searches without closing their directory
++     * (Def Jam's profile list, upstream #271) fills the table, and every
++     * later search failed. The least recently used one is given up. */
++    fprintf(stderr, "[KERNEL] directory search table full: dropping the oldest search\n");
++    if (s_dir_contexts[oldest].find_handle != INVALID_HANDLE_VALUE)
++        FindClose(s_dir_contexts[oldest].find_handle);
++    s_dir_contexts[oldest].find_handle = NULL;
++    s_dir_contexts[oldest].file_handle = FileHandle;
++    s_dir_contexts[oldest].first_done = FALSE;
++    s_dir_contexts[oldest].last_use = ++s_dir_clock;
+     LeaveCriticalSection(&s_dir_cs);
+-    return NULL;
++    return &s_dir_contexts[oldest];
+ }
+ 
+ /* A closed directory handle takes its enumeration with it. Host handle values
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
 index 45d548c..0c41b1b 100644
 --- a/src/kernel/kernel_hal.c
@@ -8305,7 +9020,7 @@ index 0000000..e27083f
 +#endif
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index 57e8f8e..b3751c0 100644
+index 57e8f8e..81b4150 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -45,6 +45,9 @@
@@ -11095,7 +11810,18 @@ index 57e8f8e..b3751c0 100644
          s_ftrace = 2;
          fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
      }
-@@ -4011,6 +6333,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+@@ -3701,7 +6023,9 @@ static void draw_primitive(void)
+         }
+     }
+ 
+-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
++    static int exec_verbose = -1;   /* read once: getenv costs ~1.4 us and this runs per draw (upstream #365) */
++    if (exec_verbose < 0) exec_verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
++    if (exec_verbose) {
+         static int shown;
+         if (shown++ < 6) {
+             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
+@@ -4011,6 +6335,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
      }
      return 0;
  }
@@ -11161,7 +11887,7 @@ index 57e8f8e..b3751c0 100644
  /* The texture stage registers, all four stages. Stage i's registers are
   * 0x1B00 + 0x40*i onwards; only stage 0 used to be decoded, which was
   * enough for menus drawn one texture at a time and not for a 3D frame that
-@@ -4067,6 +6448,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4067,6 +6450,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
          break;
      }
      tex_update_valid(t);
@@ -11170,7 +11896,7 @@ index 57e8f8e..b3751c0 100644
      if (stage == 0)
          record_tex_reg(method, param);
  }
-@@ -4241,6 +6624,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4241,6 +6626,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -11186,7 +11912,7 @@ index 57e8f8e..b3751c0 100644
      if (s_ftrace == 2) {
          /* RECOMP_FRAME_TRACE_METHODS: every method of the traced frame,
           * less the bulk (vertex data, program and constant uploads). */
-@@ -4297,6 +6689,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4297,6 +6691,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          *r = param;
          return;
      }
@@ -11204,7 +11930,7 @@ index 57e8f8e..b3751c0 100644
      if (subch != 0) {                      /* 3D class lives on subchannel 0 */
          note_unhandled(method, param);
          return;
-@@ -4313,6 +6716,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4313,6 +6718,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case NV097_SET_SURFACE_FORMAT:
          s_gpu.format = param;
          surface_apply_clip();
@@ -11232,7 +11958,7 @@ index 57e8f8e..b3751c0 100644
          break;
      case 0x1D98:                       /* SET_CLEAR_RECT_HORIZONTAL */
          s_gpu.clear_rect_h = param;
-@@ -4381,9 +6805,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4381,9 +6807,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
          uint32_t at = dma_resolve(param & 0x00FFFFFFu);
          uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
@@ -11264,7 +11990,7 @@ index 57e8f8e..b3751c0 100644
          break;
      }
      case NV097_SET_BLEND_COLOR:
-@@ -4400,7 +6846,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4400,7 +6848,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                      param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                      s_gpu.clear_color, 10);
@@ -11308,7 +12034,7 @@ index 57e8f8e..b3751c0 100644
          if (param & 0x01)                         /* Z */
              zbuf_clear();
          break;
-@@ -4415,6 +6897,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4415,6 +6899,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              /* Three ways a batch can have arrived, and only one is in use at
               * a time: vertices completed by SET_VERTEX4F, a payload written
               * with INLINE_ARRAY, or indices into the title's own arrays. */
@@ -11316,7 +12042,7 @@ index 57e8f8e..b3751c0 100644
              if (s_gpu.imm_count)
                  draw_immediate();
              else if (s_gpu.inline_count)
-@@ -4456,6 +6939,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4456,6 +6941,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
      case NV097_ARRAY_ELEMENT16:
          /* Two 16-bit indices per parameter word. */
@@ -11328,7 +12054,7 @@ index 57e8f8e..b3751c0 100644
          if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
-@@ -4500,6 +6988,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4500,6 +6990,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                           ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                           : s_gpu.flip_write + 1;
          s_gpu.flips++;
@@ -11336,7 +12062,7 @@ index 57e8f8e..b3751c0 100644
          frame_trace_flip();
          return;
  
-@@ -4513,13 +7002,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4513,13 +7004,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint32_t stall_vbl;
          (void)flip_clock(stall_ns, &clock_ok);
          stall_vbl = s_walk_vbl;
@@ -11370,7 +12096,7 @@ index 57e8f8e..b3751c0 100644
          /* And this is a completed swap, which is what a title's own swap
           * counter counts -- see xbox_Nv2aFrameCounterFlip. */
          xbox_Nv2aFrameCounterFlip();
-@@ -4546,6 +7052,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4546,6 +7054,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              uint32_t pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch
                                                  : s_gpu.pitch;
              if (done) {
@@ -11379,7 +12105,7 @@ index 57e8f8e..b3751c0 100644
                  xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                  xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
                  xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-@@ -4575,6 +7083,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4575,6 +7085,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.drawn_stale = 1;
          if (s_backend && s_backend->flip)
              s_backend->flip();
@@ -11389,7 +12115,7 @@ index 57e8f8e..b3751c0 100644
  
          if (verbose) {
              static unsigned n;
-@@ -4664,6 +7175,54 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4664,6 +7177,54 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * them -- so they are constants that happen to arrive by method.
           * Dropped, every vertex program put its whole batch at the origin:
           * no 3D anywhere, and a black car on the garage screen. */
@@ -11444,7 +12170,7 @@ index 57e8f8e..b3751c0 100644
          if (method >= 0x0A20 && method < 0x0A30) {
              nv2a_vsh_constant_component(59, (method - 0x0A20) / 4, param);
              break;
-@@ -4899,6 +7458,7 @@ void nv2a_pb_exec_report(void)
+@@ -4899,6 +7460,7 @@ void nv2a_pb_exec_report(void)
          last_flips = s_gpu.flips;
          last_ms = now;
      }
@@ -13611,7 +14337,7 @@ index 3fafbe7..0de8ebf 100644
                            d3d11 dxgi dxguid d3dcompiler)
  else()
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..a0cdd59 100644
+index cee70c0..9add7d7 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,89 @@
@@ -13959,7 +14685,7 @@ index cee70c0..a0cdd59 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,68 +369,898 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,68 +369,918 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -14009,6 +14735,8 @@ index cee70c0..a0cdd59 100644
 +    int  refresh;           /* Fullscreen's refresh: REFRESH_AUTO, REFRESH_MAX or Hz */
 +    int  rumble, deadzone;  /* [input]; applied to the input layer at start */
 +    int  square;            /* [input] square_stick: full diagonals, as on the Duke */
++    int  playstation;       /* [input] playstation: XBOX_PS_OFF, _ON or _AUTO */
++    int  volume;            /* [audio] volume: master volume, 0 to 100 */
 +    int  skip_intros;       /* [game] skip_intros: the game's intro movies stay unplayed */
 +    int  focus_pause;       /* the game and its sound wait while the window is in the background */
 +    int  gpu;               /* the GPU back end draws (RECOMP_PB_BACKEND=d3d11) */
@@ -14289,6 +15017,13 @@ index cee70c0..a0cdd59 100644
 +    c->rumble = cfg_int_in("input", "RECOMP_RUMBLE", "rumble", 1) != 0;
 +    c->deadzone = cfg_int_in("input", "RECOMP_PAD_DEADZONE", "deadzone", 0);
 +    c->square = cfg_int_in("input", "RECOMP_PAD_SQUARE", "square_stick", 0) != 0;
++    cfg_str_in("input", "RECOMP_PAD_PLAYSTATION", "playstation", "auto", buf, sizeof buf);
++    c->playstation = !_stricmp(buf, "on") || !strcmp(buf, "1") ? XBOX_PS_ON
++                      : !_stricmp(buf, "off") || !strcmp(buf, "0") ? XBOX_PS_OFF
++                      : XBOX_PS_AUTO;
++    c->volume = cfg_int_in("audio", "RECOMP_VOLUME", "volume", 100);
++    if (c->volume < 0) c->volume = 0;
++    if (c->volume > 100) c->volume = 100;
 +    c->skip_intros = cfg_int_in("game", "RECOMP_SKIP_INTROS", "skip_intros", 0) != 0;
 +    c->render_scale = cfg_int("RECOMP_RENDER_SCALE", "render_scale", 1);
 +    if (c->render_scale < 1 || c->render_scale > 4)
@@ -14328,6 +15063,8 @@ index cee70c0..a0cdd59 100644
 +            : c->scale == SCALE_STRETCH ? "stretch" : "fit",
 +            c->mode, c->window_scale, c->gdi ? "gdi" : "d3d11",
 +            c->gpu ? "gpu" : "software", c->render_scale, c->widescreen);
++    fprintf(stderr, "  [FBWIN] volume %d%%, PlayStation pads %s\n", c->volume,
++            c->playstation == XBOX_PS_ON ? "on" : c->playstation == XBOX_PS_OFF ? "off" : "auto");
 +}
 +
 +static void cfg_load(void)
@@ -14808,6 +15545,15 @@ index cee70c0..a0cdd59 100644
 +static int           s_active = 1;      /* the window has the focus */
 +
 +extern void xa2_set_volume(float volume);   /* src/apu/apu_xaudio2.c */
++extern void xa2_set_gain(float gain);
++
++/* Master volume, 0 to 100, as the output's amplitude: squared, so each
++ * step sounds about as big as the last (50% is -12 dB). */
++static void volume_apply(void)
++{
++    float v = s_cfg.volume / 100.0f;
++    xa2_set_gain(v * v);
++}
 +
 +static void focus_pause_update(void)
 +{
@@ -14854,9 +15600,9 @@ index cee70c0..a0cdd59 100644
 +            const RECT *r = (const RECT *)l;
 +            SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
 +                         SWP_NOZORDER | SWP_NOACTIVATE);
-         }
-         return 0;
- 
++        }
++        return 0;
++
 +    /* Fullscreen at a resolution of its own: Alt+Tab gives the desktop back
 +     * and minimises; coming back switches again (in the window loop, out of
 +     * this message). */
@@ -14869,9 +15615,9 @@ index cee70c0..a0cdd59 100644
 +            ShowWindow(h, SW_MINIMIZE);
 +        } else if (w && s_disp.away) {
 +            InterlockedExchange(&s_want_display_reapply, 1);
-+        }
-+        return 0;
-+
+         }
+         return 0;
+ 
 +    case WM_ERASEBKGND:
 +        return 1;                       /* every pixel is drawn each frame */
 +
@@ -14903,7 +15649,7 @@ index cee70c0..a0cdd59 100644
          xbox_InputKeySet((int)w, 1);
          /* A Shift, Ctrl or Alt is also its side's key, for bindings to
           * "lshift" and the like; wParam stays the either-side one. */
-@@ -348,11 +1306,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -348,11 +1326,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
  
      /* Mouse buttons go in the same table, for bindings that name them.
       * Capturing the mouse while one is down delivers its release even
@@ -14923,7 +15669,7 @@ index cee70c0..a0cdd59 100644
          {
              int down = 0;
              int vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
-@@ -369,6 +1334,14 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -369,6 +1354,14 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      case WM_KILLFOCUS:
          xbox_InputKeysClear();
          return 0;
@@ -14938,15 +15684,47 @@ index cee70c0..a0cdd59 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,41 +1427,2805 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,99 +1447,2906 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
 -/* GDI: the frame letterboxed into the client area, like the D3D11
 - * presenter; the borders are cleared when the size changes. */
 -static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+-{
+-    static LONG lw, lh;
+-    RECT c;
+-    LONG cw, ch, w, h;
+-    GetClientRect(hwnd, &c);
+-    cw = c.right - c.left; ch = c.bottom - c.top;
+-    if (cw <= 0 || ch <= 0)
+-        return;
+-    if (cw != lw || ch != lh) {
+-        FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
+-        lw = cw; lh = ch;
+-    }
+-    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
+-        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
+-    } else {
+-        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
+-    }
+-    SetStretchBltMode(hdc, HALFTONE);
+-    SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
+-    StretchDIBits(hdc, (cw - w) / 2, (ch - h) / 2, w, h,
+-                  0, 0, (int)s_fb_width, (int)s_fb_height,
+-                  s_rgb, bi, DIB_RGB_COLORS, SRCCOPY);
+-}
 +/* ---- settings overlay --------------------------------------------------- */
-+
+ 
+-/* The converted frame in s_rgb, on screen: D3D11 when it is up (which waits
+- * for vsync, so returns 1 when the loop is already paced), else GDI. */
+-static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+-{
+-    if (gpu_present_active())
+-        return gpu_present_frame(s_rgb);
+-    gdi_blit(hwnd, hdc, bi);
+-    return 0;
+-}
 +/* F10, or Back+Start on the pad, opens a menu over the game: the display
 + * settings above, the FPS counter, rumble and the stick dead zone, a
 + * screenshot, and saving all of it to the ini. While it is open the title
@@ -14964,9 +15742,12 @@ index cee70c0..a0cdd59 100644
 +enum { OV_DISPMODE, OV_MONITOR, OV_RESOLUTION, OV_APPLY, OV_VSYNC, OV_FILTER, OV_SCALE, OV_GPU, OV_RENDER, OV_WIDE,
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_FOCUSPAUSE, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
-+       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO, OV_ITEMS };
++       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO,
++       OV_PSPADS, OV_VOLUME, OV_ITEMS };
 +#define OV_MAX_ROWS 24
-+
+ 
+-static DWORD WINAPI fb_thread(LPVOID unused)
+-{
 +enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_COUNT };
 +static const char *const s_page_names[PG_COUNT] = {
 +    "Display", "Graphics", "Controls", "System"
@@ -15020,40 +15801,12 @@ index cee70c0..a0cdd59 100644
 +static void take_screenshot(void);
 +
 +static int ov_visible(void)
- {
--    static LONG lw, lh;
--    RECT c;
--    LONG cw, ch, w, h;
--    GetClientRect(hwnd, &c);
--    cw = c.right - c.left; ch = c.bottom - c.top;
--    if (cw <= 0 || ch <= 0)
--        return;
--    if (cw != lw || ch != lh) {
--        FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
--        lw = cw; lh = ch;
--    }
--    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
--        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
--    } else {
--        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
--    }
--    SetStretchBltMode(hdc, HALFTONE);
--    SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
--    StretchDIBits(hdc, (cw - w) / 2, (ch - h) / 2, w, h,
--                  0, 0, (int)s_fb_width, (int)s_fb_height,
--                  s_rgb, bi, DIB_RGB_COLORS, SRCCOPY);
++{
 +    return s_launcher || s_ov_open || (s_cfg.fps_counter && s_ov.fps[0]);
- }
- 
--/* The converted frame in s_rgb, on screen: D3D11 when it is up (which waits
-- * for vsync, so returns 1 when the loop is already paced), else GDI. */
--static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
++}
++
 +static void ov_status(const char *msg)
- {
--    if (gpu_present_active())
--        return gpu_present_frame(s_rgb);
--    gdi_blit(hwnd, hdc, bi);
--    return 0;
++{
 +    snprintf(s_ov.status, sizeof s_ov.status, "%s", msg);
 +    s_ov.status_until = GetTickCount() + 3000;
 +    s_ov.dirty = 1;
@@ -15310,10 +16063,14 @@ index cee70c0..a0cdd59 100644
 +        rows[n++] = OV_RUMBLE;
 +        rows[n++] = OV_DEADZONE;
 +        rows[n++] = OV_SQUARE;
++#if defined(_WIN32)
++        rows[n++] = OV_PSPADS;
++#endif
 +        rows[n++] = OV_DEFAULTS;
 +        break;
 +    default:
 +        if (s_launcher) {
++            rows[n++] = OV_VOLUME;
 +            rows[n++] = OV_FOCUSPAUSE;
 +            if (xbox_PathHasIntroMovies())
 +                rows[n++] = OV_SKIPINTRO;
@@ -15322,6 +16079,7 @@ index cee70c0..a0cdd59 100644
 +            return n;
 +        }
 +        rows[n++] = OV_CLOSE;
++        rows[n++] = OV_VOLUME;
 +        rows[n++] = OV_FOCUSPAUSE;
 +        if (xbox_PathHasIntroMovies())
 +            rows[n++] = OV_SKIPINTRO;
@@ -15394,7 +16152,8 @@ index cee70c0..a0cdd59 100644
 +        "Widescreen (16:9)", "Anisotropic filtering", "Sharpening", "FXAA",
 +        "Frame generation", "FPS counter", "Rumble", "Stick dead zone", "Pause in background", "Take screenshot",
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Resume",
-+        "Play", "Settings", "Back", "Refresh rate", "Restore defaults", "Shader", "Square stick", "Skip intro movies"
++        "Play", "Settings", "Back", "Refresh rate", "Restore defaults", "Shader", "Square stick", "Skip intro movies",
++        "PlayStation pads", "Master volume"
 +    };
 +    if (s_gpu_pending < 0)
 +        s_gpu_pending = s_cfg.gpu;
@@ -15455,6 +16214,15 @@ index cee70c0..a0cdd59 100644
 +    case OV_RUMBLE:     snprintf(value, n, "%s", xbox_InputGetRumble() ? "On" : "Off"); break;
 +    case OV_SQUARE:     snprintf(value, n, "%s", xbox_InputGetSquareStick() ? "On" : "Off"); break;
 +    case OV_SKIPINTRO:  snprintf(value, n, "%s", xbox_PathGetSkipIntros() ? "On" : "Off"); break;
++    case OV_PSPADS: {
++        int m = xbox_InputGetPlayStation();
++        snprintf(value, n, "%s", m == XBOX_PS_ON ? "On" : m == XBOX_PS_OFF ? "Off" : "Auto");
++        break;
++    }
++    case OV_VOLUME:
++        if (s_cfg.volume) snprintf(value, n, "%d%%", s_cfg.volume);
++        else              snprintf(value, n, "Muted");
++        break;
 +    case OV_DEADZONE: {
 +        int dz = xbox_InputGetDeadZone();
 +        if (dz) snprintf(value, n, "%d%%", (dz * 100 + 16383) / 32767);
@@ -15497,7 +16265,9 @@ index cee70c0..a0cdd59 100644
 +        "Puts this tab's settings back to the game's defaults. Display mode and monitor still wait for Apply.",
 +        "RetroArch shader preset over the finished picture, from the shaders folder beside the game.",
 +        "Stretches the stick\'s diagonals to the corners, as on the original Xbox pad. For games that run faster on a diagonal.",
-+        "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play."
++        "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play.",
++        "DualShock 4 and DualSense, by USB or Bluetooth. Auto ignores them while an Xbox pad (or Steam Input, DS4Windows) is connected.",
++        "The volume of everything the game plays: music, effects and movies."
 +    };
 +    return i >= 0 && i < OV_ITEMS ? help[i] : NULL;
 +}
@@ -15550,6 +16320,13 @@ index cee70c0..a0cdd59 100644
 +    snprintf(v, sizeof v, "%d", xbox_InputGetDeadZone());
 +    ok &= WritePrivateProfileStringA("input", "deadzone", v, s_ini);
 +    ok &= WritePrivateProfileStringA("input", "square_stick", xbox_InputGetSquareStick() ? "1" : "0", s_ini);
++#if defined(_WIN32)
++    ok &= WritePrivateProfileStringA("input", "playstation",
++                                     xbox_InputGetPlayStation() == XBOX_PS_ON ? "on"
++                                     : xbox_InputGetPlayStation() == XBOX_PS_OFF ? "off" : "auto", s_ini);
++#endif
++    snprintf(v, sizeof v, "%d", s_cfg.volume);
++    ok &= WritePrivateProfileStringA("audio", "volume", v, s_ini);
 +    if (xbox_PathHasIntroMovies())
 +        ok &= WritePrivateProfileStringA("game", "skip_intros", xbox_PathGetSkipIntros() ? "1" : "0", s_ini);
 +    if (ok) {
@@ -15678,6 +16455,20 @@ index cee70c0..a0cdd59 100644
 +    case OV_FOCUSPAUSE: s_cfg.focus_pause = !s_cfg.focus_pause; focus_pause_update(); break;
 +    case OV_RUMBLE:     xbox_InputSetRumble(!xbox_InputGetRumble()); break;
 +    case OV_SQUARE:     xbox_InputSetSquareStick(!xbox_InputGetSquareStick()); break;
++    case OV_PSPADS: {                       /* Auto, On, Off, around */
++        static const int order[3] = { XBOX_PS_AUTO, XBOX_PS_ON, XBOX_PS_OFF };
++        int m = xbox_InputGetPlayStation();
++        for (i = 0; i < 2 && order[i] != m; i++)
++            ;
++        xbox_InputSetPlayStation(order[(i + 3 + dir) % 3]);
++        break;
++    }
++    case OV_VOLUME:                         /* Muted, 10% ... 100% */
++        s_cfg.volume = (s_cfg.volume / 10 + dir) * 10;
++        if (s_cfg.volume < 0) s_cfg.volume = 0;
++        if (s_cfg.volume > 100) s_cfg.volume = 100;
++        volume_apply();
++        break;
 +    case OV_SKIPINTRO:
 +        s_cfg.skip_intros = !xbox_PathGetSkipIntros();
 +        xbox_PathSetSkipIntros(s_cfg.skip_intros);
@@ -15751,8 +16542,11 @@ index cee70c0..a0cdd59 100644
 +        xbox_InputSetRumble(d.rumble);
 +        xbox_InputSetDeadZone(d.deadzone);
 +        xbox_InputSetSquareStick(d.square);
++        xbox_InputSetPlayStation(d.playstation);
 +        break;
 +    default:
++        s_cfg.volume = d.volume;
++        volume_apply();
 +        s_cfg.focus_pause = d.focus_pause;
 +        focus_pause_update();
 +        s_cfg.skip_intros = d.skip_intros;
@@ -16349,7 +17143,7 @@ index cee70c0..a0cdd59 100644
 +    {
 +        int ph = fh * 9 / 10, x;
 +        SIZE sz;
-+        const char *k1 = s_ov.pad_prompts ? "A" : "Enter";
++        const char *k1 = s_ov.pad_prompts ? (xbox_InputPortIsPlayStation(0) ? "Cross" : "A") : "Enter";
 +        const char *k2 = s_ov.pad_prompts ? "D-pad" : "Up/Down";
 +        int w1, w2;
 +        GetTextExtentPoint32A(s_ov.dc, k1, (int)strlen(k1), &sz); w1 = sz.cx;
@@ -16502,7 +17296,8 @@ index cee70c0..a0cdd59 100644
 +            }
 +            SelectObject(s_ov.dc, finef);
 +            SetRect(&r, x, tab_y, p.right - pad, tab_y + tab_h);
-+            ov_text(s_ov.pad_prompts ? "LB / RB" : "Q / E", r, DT_RIGHT, s_th.dim);
++            ov_text(!s_ov.pad_prompts ? "Q / E" : xbox_InputPortIsPlayStation(0) ? "L1 / R1" : "LB / RB",
++                    r, DT_RIGHT, s_th.dim);
 +        }
 +        ov_line(ml + pad, p.right - pad, tab_y + tab_h, 1, s_th.dim);
 +        SelectObject(s_ov.dc, font);
@@ -16553,9 +17348,10 @@ index cee70c0..a0cdd59 100644
 +            int h = fh * 6 / 5, y = top + (p.bottom - top - h) / 2, x = ml + pad;
 +            const char *back = s_launcher ? "Back" : "Close";
 +            if (s_ov.pad_prompts) {
-+                x = ov_prompt(x, y, h, "A", "Select");
++                int ps = xbox_InputPortIsPlayStation(0);
++                x = ov_prompt(x, y, h, ps ? "Cross" : "A", "Select");
 +                x = ov_prompt(x, y, h, "D-pad", "Change");
-+                ov_prompt(x, y, h, "B", back);
++                ov_prompt(x, y, h, ps ? "Circle" : "B", back);
 +            } else {
 +                x = ov_prompt(x, y, h, "Enter", "Select");
 +                x = ov_prompt(x, y, h, "Left/Right", "Change");
@@ -17772,10 +18568,10 @@ index cee70c0..a0cdd59 100644
 +        snprintf(s_notice, sizeof s_notice, "Screenshot saved: %s", path);
 +    }
 +    s_notice_until = GetTickCount() + 3000;
- }
- 
- static DWORD WINAPI fb_thread(LPVOID unused)
-@@ -496,57 +4233,56 @@ static DWORD WINAPI fb_thread(LPVOID unused)
++}
++
++static DWORD WINAPI fb_thread(LPVOID unused)
++{
      HWND hwnd;
      HDC hdc;
      BITMAPINFO bi;
@@ -17866,7 +18662,7 @@ index cee70c0..a0cdd59 100644
  
      memset(&bi, 0, sizeof(bi));
      bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-@@ -557,37 +4293,195 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -557,37 +4357,197 @@ static DWORD WINAPI fb_thread(LPVOID unused)
      bi.bmiHeader.biCompression = BI_RGB;
  
      s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
@@ -17898,6 +18694,8 @@ index cee70c0..a0cdd59 100644
 +    xbox_InputSetRumble(s_cfg.rumble);
 +    xbox_InputSetDeadZone(s_cfg.deadzone);
 +    xbox_InputSetSquareStick(s_cfg.square);
++    xbox_InputSetPlayStation(s_cfg.playstation);
++    volume_apply();
 +    xbox_PathSetSkipIntros(s_cfg.skip_intros);
  
      while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
@@ -18077,7 +18875,7 @@ index cee70c0..a0cdd59 100644
          }
          {
              /* One dump a few seconds in, so the title has had time to render
-@@ -599,45 +4493,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +4559,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -18193,7 +18991,7 @@ index cee70c0..a0cdd59 100644
      return 0;
  }
  
-@@ -645,7 +4589,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +4655,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -18202,7 +19000,7 @@ index cee70c0..a0cdd59 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +4600,44 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +4666,44 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  

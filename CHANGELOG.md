@@ -3,8 +3,19 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
-## Unreleased
+## 1.1.0 (2026-12-02)
 
+PlayStation controllers, a master volume, and a newer toolkit.
+
+- **PlayStation controllers.** A DualShock 4 or DualSense now works on its
+  own, by USB or Bluetooth, with rumble. No Steam Input or DS4Windows
+  needed. The PS button opens the settings menu, and the menu shows Cross and
+  Circle while you use one. "PlayStation pads" on the Controls tab is Auto by
+  default: it ignores them while an Xbox pad is connected, so a pad that Steam
+  Input or DS4Windows already shows as an Xbox one doesn't count twice.
+- **Master volume** on the System tab.
+- **Laptops with two graphics chips** now run it on the fast one (NVIDIA or
+  AMD) instead of the built-in one.
 - **Toolkit moved to xboxrecomp v0.18.0**, with its fixes to how the game's
   code is translated: CPU flags kept across calls, narrow constants read at
   their real width, overflow and parity flags, the frame pointer across calls,

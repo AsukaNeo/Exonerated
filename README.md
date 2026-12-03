@@ -21,10 +21,11 @@
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/Exonerated/issues/new/choose">Report a bug</a>
+  &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
 
 > [!NOTE]
-> Version 1.0. Full matches play from start to finish and Conquest works. A few
+> Version 1.1. Full matches play from start to finish and Conquest works. A few
 > small graphics glitches remain. If you hit something, please
 > [open an issue](https://github.com/AsukaNeo/Exonerated/issues/new/choose).
 
@@ -49,7 +50,7 @@ Preview - [YouTube Gameplay Video](https://www.youtube.com/watch?v=RiJnfr17ujQ)
 | Frame rate | 30 in matches, 60 in menus | The same game speed, plus optional frame generation for high refresh rate monitors |
 | Image options | None | Anisotropic filtering, sharpening, FXAA and RetroArch shaders (CRT looks, AMD FSR) |
 | Display | Your TV | Windowed, Borderless or Fullscreen, on any monitor |
-| Controls | Xbox pad | Any Xbox-style controller with rumble, or the keyboard |
+| Controls | Xbox pad | Xbox-style controllers, DualShock 4 and DualSense with rumble, or the keyboard |
 | Saves | The console's hard drive | A `saves` folder next to the exe, so the whole thing is portable |
 
 ## Where it's at
@@ -134,7 +135,9 @@ xbox_kernel.log      the last run's log, for bug reports
 
 ## Controls
 
-Any Xbox-style controller works and plays as player 1. On the keyboard, Enter
+Any Xbox-style controller works, and so do the DualShock 4 and DualSense, by
+USB or Bluetooth (the PS button opens the settings menu). The first pad plays
+as player 1. On the keyboard, Enter
 is Start, Z X C V are A B X Y, WASD moves and the arrow keys are the d-pad.
 
 | Key | What it does |
@@ -185,8 +188,12 @@ explaining what it does, and the mouse works too.
 - **Rumble** and an extra **stick dead zone** for worn sticks.
 - **Square stick**: stretches a modern pad's diagonals to the corners, the way
   the original Xbox pad reached them.
+- **PlayStation pads**: Auto reads a DualShock 4 or DualSense only while no
+  Xbox pad is connected, so a pad that Steam Input or DS4Windows already shows
+  as an Xbox one doesn't count twice. On or Off for the rest.
 
 ### System
+- **Master volume**, 0 to 100%.
 - **Pause in background** (off by default): the game and its sound stop while
   the window is in the background or minimised.
 - **Skip intro movies** (off by default): straight to the title screen,
@@ -260,6 +267,11 @@ If you want to poke at the code, start with
 - A professional coder's input throughout
 
 Licences and details for all of these are in [NOTICE](NOTICE).
+
+## Support
+
+If you'd like to support this and the other ports, you can buy me a coffee on
+[Ko-fi](https://ko-fi.com/asukaneo).
 
 ## AI assistance
 

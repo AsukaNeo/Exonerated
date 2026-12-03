@@ -18,9 +18,10 @@ buttons, whichever you used last.
 
 Most things change on the spot: vsync, scaling and filtering, render
 resolution, the image options (anisotropic filtering, sharpening, FXAA, frame
-generation), the FPS counter, rumble, the stick dead zone and pausing in the
-background. Save settings (System tab) writes it all to `exonerated.ini`, and
-Restore defaults on each tab puts that tab back to how the download ships.
+generation), the FPS counter, rumble, the stick dead zone, PlayStation pads,
+the master volume and pausing in the background. Save settings (System tab)
+writes it all to `exonerated.ini`, and Restore defaults on each tab puts that
+tab back to how the download ships.
 
 Display mode, Monitor and Resolution wait for "Apply display changes", which
 shows up once you've changed one; closing the menu drops them. Fullscreen
@@ -88,6 +89,10 @@ frame_gen=off      ; blend or motion: fills a high refresh rate display with
 rumble=1           ; 0 turns rumble off
 deadzone=0         ; extra stick dead zone, 0 to 32000
 square_stick=0     ; 1 stretches the stick's diagonals to the corners
+playstation=auto   ; auto, on or off: DualShock 4 and DualSense pads (see below)
+
+[audio]
+volume=100         ; master volume, 0 (muted) to 100
 
 [game]
 skip_intros=0      ; 1 starts at the title screen, without the intro movies
@@ -97,7 +102,8 @@ The environment variable for each one is its name in capitals with `RECOMP_`
 in front, for example `RECOMP_RENDER_SCALE=2`. A few have their own names: the
 renderer is `RECOMP_PB_BACKEND=d3d11` or `cpu`, `mode` is `RECOMP_DISPLAY_MODE`,
 `pause_on_focus_loss` is `RECOMP_FOCUS_PAUSE`, `deadzone` is
-`RECOMP_PAD_DEADZONE` and `square_stick` is `RECOMP_PAD_SQUARE`.
+`RECOMP_PAD_DEADZONE`, `square_stick` is `RECOMP_PAD_SQUARE` and
+`playstation` is `RECOMP_PAD_PLAYSTATION`.
 
 A few notes:
 
@@ -112,8 +118,9 @@ A few notes:
 
 ## Controller
 
-Any XInput controller works: Xbox 360, One or Series, or most other pads
-through Steam Input or DS4Windows. It plays as player 1, and you can plug it in
+Any XInput controller works (Xbox 360, One or Series), and so do the
+DualShock 4 and DualSense, by USB or Bluetooth. Other pads work through Steam
+Input or DS4Windows. The first pad plays as player 1, and you can plug it in
 or swap it while the game is running. The keyboard works at the same time.
 
 | PC pad | Xbox | Keyboard |
@@ -127,6 +134,10 @@ or swap it while the game is running. The keyboard works at the same time.
 | Start / Back | Start / Back | Enter / Backspace |
 | LS / RS click | Left / right thumb | Shift / Ctrl |
 
+On a PlayStation pad, Cross Circle Square Triangle are A B X Y, L1 / R1 are
+White / Black, L2 / R2 the triggers, Share (Create) is Back and Options is
+Start. The PS button is Back+Start, so it opens the settings menu.
+
 - The right stick strafes. LT works as a modifier with the face buttons (LT+B
   is a slide tackle, LT+A a dive), and RT swings the camera to the objective.
 - On the Xbox, A B X Y, Black and White are pressure sensitive. A PC pad just
@@ -134,6 +145,11 @@ or swap it while the game is running. The keyboard works at the same time.
 - The game has its own stick dead zone. If your stick still drifts, raise
   `deadzone`.
 - You'll feel rumble on hits and tackles.
+- **PlayStation pads** (Controls tab) is Auto by default: a DualShock 4 or
+  DualSense is read only while no Xbox-style pad is connected. Steam Input and
+  DS4Windows show a PlayStation pad as an Xbox one, so this keeps one pad from
+  counting as two players. Set it to On to play an Xbox pad and a PlayStation
+  pad together, or Off to leave PlayStation pads to Steam or DS4Windows.
 
 How the controller is wired up underneath is in
 [developers.md](developers.md#the-controller-under-the-hood).

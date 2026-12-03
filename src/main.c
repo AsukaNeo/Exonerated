@@ -27,6 +27,12 @@
 #include "game_check.h"
 #include "game_import.h"
 
+/* On a laptop with two GPUs, the NVIDIA and AMD drivers read these from the
+ * exe and run it on the fast one rather than the integrated chip (as MvC2
+ * and Counter-Strike's ports do). */
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+
 /*
  * If xboxrecomp.h is not an umbrella header in your setup, include
  * the individual headers directly:
