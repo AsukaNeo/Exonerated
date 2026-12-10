@@ -15,10 +15,10 @@ index 6138405..2d81120 100644
  # Provides link-time libraries for statically recompiled Xbox games.
  # Pattern: extract emulator subsystems (xemu) into reusable static libraries.
 diff --git a/NOTICE b/NOTICE
-index a47ab74..9ff32ff 100644
+index a47ab74..960d53c 100644
 --- a/NOTICE
 +++ b/NOTICE
-@@ -76,6 +76,24 @@ Derived algorithms — credited, independently implemented
+@@ -76,6 +76,58 @@ Derived algorithms — credited, independently implemented
    label.
  
  
@@ -38,6 +38,40 @@ index a47ab74..9ff32ff 100644
 +    src/d3d/nv2a_shader_cpu.h      shared CPU helpers
 +
 +  Nothing from that repository's src/apu/dsp/ (GPL) is included.
++
++
++MIT — Sprite Fusion's fire effect (launcher title fire)
++-------------------------------------------------------
++
++  https://www.spritefusion.com, fire.ts. "Copyright (c) 2026 Hugo Duprez".
++
++    src/video/fb_fire.c   ported to C from fire.ts: the flame tongues,
++                          licks, embers, smoke and glow, their colour
++                          ramps and motion. Local changes are listed at
++                          the top of the file.
++
++  MIT License
++
++  Copyright (c) 2026 Hugo Duprez
++
++  Permission is hereby granted, free of charge, to any person obtaining a
++  copy of this software and associated documentation files (the
++  "Software"), to deal in the Software without restriction, including
++  without limitation the rights to use, copy, modify, merge, publish,
++  distribute, sublicense, and/or sell copies of the Software, and to
++  permit persons to whom the Software is furnished to do so, subject to
++  the following conditions:
++
++  The above copyright notice and this permission notice shall be included
++  in all copies or substantial portions of the Software.
++
++  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 +
 +
  Reference material (no code taken)
@@ -2044,7 +2078,7 @@ index c2616e8..7695b2e 100644
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index b6e73e0..ab63741 100644
+index b6e73e0..acf2a9c 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -268,6 +268,38 @@ static void kernel_data_init(void)
@@ -3225,9 +3259,21 @@ index b6e73e0..ab63741 100644
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
  int xbox_DpcDrainTimer(int *ran)
-@@ -3400,6 +4369,112 @@ int xbox_DpcDrainHere(void)
-  * Initializes a DPC object. The Xbox KDPC structure is 32 bytes.
-  * We zero it and set the routine and context pointers.
+@@ -3397,9 +4366,122 @@ int xbox_DpcDrainHere(void)
+  * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
+  *                       PVOID DeferredContext)
+  *
+- * Initializes a DPC object. The Xbox KDPC structure is 32 bytes.
+- * We zero it and set the routine and context pointers.
++ * Initializes a DPC object. The Xbox KDPC is 0x1C bytes: Type, Inserted,
++ * Padding, DpcListEntry, DeferredRoutine, DeferredContext and the two
++ * SystemArguments. We zero it and set the routine and context pointers.
++ *
++ * [kd1] It used to zero 32. DirectSound (DSOUND 3936, Dave Mirra 2) keeps
++ * the head of its timer list in the four bytes after a KDPC, so the extra
++ * dword cleared the list's forward link; the next timer insert then walked
++ * a list with no way back to its head, forever, holding DISPATCH: a hang
++ * on the level select, every time with the same inputs.
   */
 +/* ---- [wt1] hardware write watchpoint (diagnostic) ------------------------ */
 +void xbox_DumpGuestStack(const char *tag);
@@ -3338,7 +3384,22 @@ index b6e73e0..ab63741 100644
  static void bridge_KeInitializeDpc(void)
  {
      uint32_t dpc_va = STACK_ARG(0);
-@@ -3422,6 +4497,7 @@ static void bridge_KeInitializeDpc(void)
+@@ -3410,18 +4492,19 @@ static void bridge_KeInitializeDpc(void)
+      * makes this memset write through NULL inside the bridge. The export
+      * returns void, so refusing is doing nothing -- which is what the real
+      * kernel does with an object it cannot write. */
+-    if (!bridge_buf_ok(dpc_va, 32, "KeInitializeDpc")) {
++    if (!bridge_buf_ok(dpc_va, 0x1C, "KeInitializeDpc")) {
+         g_eax = 0;
+         return;
+     }
+ 
+-    /* Zero the structure (32 bytes) */
+-    memset(XBOX_TO_NATIVE(dpc_va), 0, 32);
++    /* Zero the structure (0x1C bytes, no more: see [kd1] above) */
++    memset(XBOX_TO_NATIVE(dpc_va), 0, 0x1C);
+ 
+     /* Set Type (0x13 = DpcObject) and fields */
      BRIDGE_MEM16(dpc_va + 0) = 0x13;   /* Type */
      BRIDGE_MEM32(dpc_va + 12) = routine; /* DeferredRoutine */
      BRIDGE_MEM32(dpc_va + 16) = context; /* DeferredContext */
@@ -3346,7 +3407,7 @@ index b6e73e0..ab63741 100644
      g_eax = 0;
  }
  
-@@ -3784,6 +4860,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3784,6 +4867,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          }
          g_fs_base = tib;
      }
@@ -3354,7 +3415,7 @@ index b6e73e0..ab63741 100644
  
      if (!kernel_timer_paced()) {
          /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-@@ -3793,9 +4870,12 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3793,9 +4877,12 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
              long long timer_due;
              int ran;
  
@@ -3369,7 +3430,7 @@ index b6e73e0..ab63741 100644
              kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
          }
      }
-@@ -4118,6 +5198,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -4118,6 +5205,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
      return (HANDLE)(uintptr_t)token;
  }
  
@@ -3379,7 +3440,7 @@ index b6e73e0..ab63741 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -5028,25 +6111,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -5028,25 +6118,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -3468,7 +3529,7 @@ index b6e73e0..ab63741 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -8503,6 +9645,8 @@ static void bridge_KePulseEvent(void)
+@@ -8503,6 +9652,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -3477,7 +3538,7 @@ index b6e73e0..ab63741 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8571,6 +9715,14 @@ static void bridge_KeResetEvent(void)
+@@ -8571,6 +9722,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -3492,7 +3553,7 @@ index b6e73e0..ab63741 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8803,6 +9955,16 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8803,6 +9962,16 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -3509,7 +3570,7 @@ index b6e73e0..ab63741 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -11139,6 +12301,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11139,6 +12308,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -3661,7 +3722,7 @@ index b6e73e0..ab63741 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11152,6 +12459,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11152,6 +12466,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -3670,7 +3731,7 @@ index b6e73e0..ab63741 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11285,3 +12594,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11285,3 +12601,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -14315,7 +14376,7 @@ index 18291d7..f447290 100644
   * and whether it has been configured. */
  uint8_t usb_gamepad_address(int pad);
 diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
-index 3fafbe7..0de8ebf 100644
+index 3fafbe7..1c76b70 100644
 --- a/src/video/CMakeLists.txt
 +++ b/src/video/CMakeLists.txt
 @@ -3,6 +3,7 @@ add_library(xbox_video STATIC
@@ -14332,12 +14393,641 @@ index 3fafbe7..0de8ebf 100644
      # gpu_present.c: the framebuffer window's D3D11 presenter.
 -    target_sources(xbox_video PRIVATE gpu_present.c)
 +    # pace_stats.c: how evenly frames reach the screen ([PACE] lines).
-+    target_sources(xbox_video PRIVATE gpu_present.c pace_stats.c fb_shader.c)
++    target_sources(xbox_video PRIVATE gpu_present.c pace_stats.c fb_shader.c fb_fire.c)
      target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                            d3d11 dxgi dxguid d3dcompiler)
  else()
+diff --git a/src/video/fb_fire.c b/src/video/fb_fire.c
+new file mode 100644
+index 0000000..4ad6148
+--- /dev/null
++++ b/src/video/fb_fire.c
+@@ -0,0 +1,598 @@
++/**
++ * A pixel fire along the bottom of the launcher's title card (fb_present.c,
++ * [display] title_fire).
++ *
++ * Ported to C from Sprite Fusion's fire effect, fire.ts (MIT License,
++ * Copyright (c) 2026 Hugo Duprez, https://www.spritefusion.com): the flame
++ * tongues, licks, embers, smoke and glow, their colour ramps and their
++ * motion are that effect's. Changed here: the fuel is a strip across the
++ * whole width instead of one box, it burns until the launcher closes, the
++ * glow of a long fire is scaled down so the overlapping lights don't burn
++ * out to white, and the simulation runs in fixed 60 Hz steps.
++ *
++ * It runs on a grid of chunky pixels (a 180th of the window's height each),
++ * in the original's units: PX world units to a grid pixel. Colours are
++ * packed as the original packs them, 0xAABBGGRR. fb_fire_frame steps it to
++ * the present and paints it into the overlay's pixels that are still
++ * black, so the title art, menu and panel stay on top and text keeps a
++ * dark edge over the flames.
++ *
++ * The original's MIT licence text is in NOTICE.
++ */
++
++#include "fb_fire.h"
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#if defined(_WIN32)
++#include <windows.h>
++#endif
++
++#define PX    2.0f
++#define SEED  37
++#define GL    0.9f
++#define SIZE  2.0f          /* the original's size option */
++#define EVERY 3             /* a tongue on every third column (the original: second) */
++#define MAXP  4096
++#define MAXL  1024
++#define MAXT  1024
++#define STEP  (1.0 / 60.0)
++
++enum { FLAME, SMOKE_K, EMBER };
++
++typedef struct { float dx, h, w, dy; } Tongue;
++typedef struct { float x, y, vx, vy, s, life, max; } Lick;
++typedef struct {
++    int k; float x, y, vx, vy, life, max; uint32_t col; float size, seed; int smokes;
++} Part;
++typedef struct { int w, h; uint32_t *d; } Px;
++
++static struct {
++    int gw, gh, pxs;
++    uint32_t *color, *light;
++    int *bx, *by, nb;
++    Tongue tg[MAXT]; int nt;
++    Lick lk[MAXL]; int nl;
++    Part ps[MAXP]; int np;
++    double t;
++    float x, y, ax, ay, vx, vy, lean, stretch, lv, wind, S, sS;
++    int placed, inited;
++    uint32_t rs;
++    uint32_t ramp[9], heat[10], smoke_ramp[5], glow, smoke, smoke1, soot;
++#if defined(_WIN32)
++    LARGE_INTEGER last, freq;
++#endif
++    double acc;
++} F;
++
++/* ---- the original's helpers --------------------------------------------- */
++
++static uint32_t rgb(float r, float g, float b, float a)
++{
++    return ((uint32_t)(int)a & 255u) << 24 | ((uint32_t)(int)b & 255u) << 16
++         | ((uint32_t)(int)g & 255u) << 8 | ((uint32_t)(int)r & 255u);
++}
++static uint32_t hexc(uint32_t v) { return rgb((float)(v >> 16 & 255), (float)(v >> 8 & 255), (float)(v & 255), 255); }
++static float ch(uint32_t c, int s) { return (float)(c >> s & 255u); }
++static uint32_t mixc(uint32_t a, uint32_t b, float t)
++{
++    float u = 1 - t;
++    return rgb(ch(a, 0) * u + ch(b, 0) * t, ch(a, 8) * u + ch(b, 8) * t,
++               ch(a, 16) * u + ch(b, 16) * t, ch(a, 24) * u + ch(b, 24) * t);
++}
++static uint32_t rampc(const uint32_t *stops, int n, float t)
++{
++    float u = (t < 0 ? 0 : t > 0.9999f ? 0.9999f : t) * (n - 1);
++    int i = (int)u;
++    return mixc(stops[i], stops[i + 1], u - i);
++}
++static float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
++static float clamp01(float v) { return clampf(v, 0, 1); }
++static float smoothf(float a, float b, float x) { float t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); }
++static float hashf(int n, int k)
++{
++    uint32_t v = (uint32_t)(n + 1 + k * 7919) * 2654435761u;
++    return (float)(v % 100000u) / 100000.0f;
++}
++static float noisef(double x, int seed)
++{
++    double fl = floor(x);
++    int i = (int)fl;
++    float f = (float)(x - fl), u = f * f * (3 - 2 * f), a = hashf(i, seed) * 2 - 1;
++    return a + (hashf(i + 1, seed) * 2 - 1 - a) * u;
++}
++static double rnext(void)
++{
++    uint32_t t = (F.rs += 0x6d2b79f5u);
++    t = (t ^ (t >> 15)) * (t | 1u);
++    t ^= t + (t ^ (t >> 7)) * (t | 61u);
++    return (double)(t ^ (t >> 14)) / 4294967296.0;
++}
++static float rrange(float a, float b) { return a + (b - a) * (float)rnext(); }
++static int rchance(float p) { return rnext() < p; }
++static float flick(double t) { return 0.74f + 0.16f * noisef(t * 7.3, 1) + 0.1f * noisef(t * 19, 2); }
++
++/* ---- drawing into a grid ------------------------------------------------ */
++
++static void px_set(Px *b, int x, int y, uint32_t c)
++{
++    if (x >= 0 && y >= 0 && x < b->w && y < b->h)
++        b->d[y * b->w + x] = c;
++}
++static void px_blend(Px *b, int x, int y, uint32_t c, float a)
++{
++    uint32_t d;
++    float oa, k;
++    int i;
++    if (x < 0 || y < 0 || x >= b->w || y >= b->h)
++        return;
++    i = y * b->w + x;
++    d = b->d[i];
++    oa = a + (ch(d, 24) / 255) * (1 - a);
++    if (oa <= 0)
++        return;
++    k = a / oa;
++    b->d[i] = rgb(ch(c, 0) * k + ch(d, 0) * (1 - k), ch(c, 8) * k + ch(d, 8) * (1 - k),
++                  ch(c, 16) * k + ch(d, 16) * (1 - k), oa * 255);
++}
++static void px_add(Px *b, int x, int y, uint32_t c, float k)
++{
++    int i = y * b->w + x;
++    uint32_t d = b->d[i];
++    float r = ch(d, 0) + ch(c, 0) * k, g = ch(d, 8) + ch(c, 8) * k, bl = ch(d, 16) + ch(c, 16) * k;
++    b->d[i] = rgb(r > 255 ? 255 : r, g > 255 ? 255 : g, bl > 255 ? 255 : bl, 255);
++}
++static void px_disc(Px *b, float cx, float cy, float r, uint32_t c, float a)
++{
++    float r2 = r * r;
++    int x, y;
++    if (a <= 0.01f)
++        return;
++    if (r <= 0.5f && a >= 1) {
++        px_set(b, (int)lroundf(cx), (int)lroundf(cy), c);
++        return;
++    }
++    for (y = (int)floorf(cy - r); y <= (int)ceilf(cy + r); y++) {
++        float dy = y + 0.5f - cy;
++        for (x = (int)floorf(cx - r); x <= (int)ceilf(cx + r); x++) {
++            float dx = x + 0.5f - cx;
++            if (dx * dx + dy * dy <= r2) {
++                if (a >= 1) px_set(b, x, y, c);
++                else        px_blend(b, x, y, c, a);
++            }
++        }
++    }
++}
++static void px_glow(Px *b, float cx, float cy, float r, uint32_t c, float k)
++{
++    int x0, x1, y0, y1, x, y;
++    if (r < 1 || k <= 0.01f)
++        return;
++    x0 = (int)floorf(cx - r); if (x0 < 0) x0 = 0;
++    x1 = (int)ceilf(cx + r);  if (x1 > b->w - 1) x1 = b->w - 1;
++    y0 = (int)floorf(cy - r); if (y0 < 0) y0 = 0;
++    y1 = (int)ceilf(cy + r);  if (y1 > b->h - 1) y1 = b->h - 1;
++    for (y = y0; y <= y1; y++) {
++        float dy = (y + 0.5f - cy) / r;
++        for (x = x0; x <= x1; x++) {
++            float dx = (x + 0.5f - cx) / r, d = dx * dx + dy * dy, f;
++            if (d >= 1)
++                continue;
++            f = 1 - sqrtf(d);
++            px_add(b, x, y, c, f * f * k);
++        }
++    }
++}
++
++/* ---- the fire ----------------------------------------------------------- */
++
++static void spawn(int k, float x, float y, float vx, float vy, float life,
++                  uint32_t col, float size, int smokes)
++{
++    Part *p;
++    if (F.np >= MAXP)
++        return;
++    p = &F.ps[F.np++];
++    p->k = k; p->x = x; p->y = y; p->vx = vx; p->vy = vy; p->life = p->max = life;
++    p->col = col; p->size = size; p->seed = (float)rnext() * 100; p->smokes = smokes;
++}
++
++static void init_colours(void)
++{
++    static const uint32_t fire[9] = { 0xffffff, 0xfff3a6, 0xffe26b, 0xffc23d, 0xff8a2a,
++                                      0xf2561d, 0xc9281f, 0x8a1f17, 0x4a1712 };
++    static const uint32_t smoke[5] = { 0x7b6f72, 0x5d5660, 0x433d48, 0x2b2630, 0x1a171e };
++    int i;
++    for (i = 0; i < 9; i++) F.ramp[i] = hexc(fire[i]);
++    for (i = 0; i < 5; i++) F.smoke_ramp[i] = hexc(smoke[i]);
++    F.smoke1 = hexc(0x5b5566);
++    F.soot = hexc(0x0d0a12);
++    for (i = 0; i < 8; i++) F.heat[i] = F.ramp[i];
++    F.heat[8] = mixc(F.ramp[8], F.soot, 0.35f);
++    F.heat[9] = mixc(F.ramp[8], F.soot, 0.65f);
++    F.glow = rgb(255, 176, 96, 255);
++    F.smoke = mixc(F.smoke1, F.ramp[6], 0.25f);
++}
++
++/* The fuel: the bottom two rows of the grid, and a tongue on every other
++ * column of it (the original's place()), plus four from random cells. */
++static int place(int gw, int gh, int pxs)
++{
++    int i, j, k, n = gw * 2;
++    int *bx = (int *)realloc(F.bx, sizeof(int) * (size_t)n);
++    int *by = bx ? (int *)realloc(F.by, sizeof(int) * (size_t)n) : NULL;
++    uint32_t *c = (uint32_t *)realloc(F.color, sizeof(uint32_t) * (size_t)gw * gh);
++    uint32_t *l = c ? (uint32_t *)realloc(F.light, sizeof(uint32_t) * (size_t)gw * gh) : NULL;
++    if (bx) F.bx = bx;
++    if (by) F.by = by;
++    if (c) F.color = c;
++    if (l) F.light = l;
++    if (!bx || !by || !c || !l)
++        return 0;
++    F.gw = gw; F.gh = gh; F.pxs = pxs;
++    for (i = 0, k = 0; i < 2; i++)
++        for (j = 0; j < gw; j++, k++)
++            F.bx[k] = j, F.by[k] = gh - 2 + i;
++    F.nb = n;
++    F.ax = gw / 2 * PX;
++    F.ay = gh * PX;
++    F.x = F.ax; F.y = F.ay; F.placed = 1;
++    F.nt = 0;
++    {
++        float fx = F.ax / PX, fy = F.ay / PX;
++        for (j = 0; j < gw && F.nt < MAXT - 4; j += EVERY) {
++            Tongue *t = &F.tg[F.nt++];
++            t->dx = j - fx; t->h = 5 + 5 * hashf(j, 2); t->w = 1.5f + 0.6f * hashf(j, 3);
++            t->dy = (gh - 2) - fy + 1;
++        }
++        for (k = 0; k < 4; k++) {
++            Tongue *t = &F.tg[F.nt++];
++            i = (int)(hashf(k, 9) * n);
++            t->dx = F.bx[i] - fx; t->h = 4 + 3 * hashf(k, 4); t->w = 1.3f;
++            t->dy = F.by[i] - fy + 1;
++        }
++    }
++    F.np = F.nl = 0;
++    return 1;
++}
++
++static float height(int i)
++{
++    float h = F.tg[i].h;
++    int n = SEED + i;
++    float leap = fmaxf(0, noisef(F.t * 2.6 + n * 3.1, n + 70) - 0.55f) * 1.6f;
++    /* Along a long strip, slow waves of taller and lower flames. */
++    float wave = 0.5f + 0.5f * noisef(F.tg[i].dx * 0.045 + F.t * 0.35, 21);
++    return (h + 0.25f * h * noisef(F.t * 3.3 + n * 1.7, n) + h * leap)
++           * (0.9f + 0.1f * flick(F.t)) * F.S * F.lv * (1 + F.stretch) * (0.35f + 0.75f * wave);
++}
++
++static void tip(int i, float *tx, float *ty)
++{
++    float h = height(i);
++    *tx = F.x + (F.tg[i].dx + F.lean * h * 0.9f) * PX;
++    *ty = F.y + (F.tg[i].dy - h * 0.88f + 4) * PX;
++}
++
++static void shed(float dt)
++{
++    float L = F.lv * 0.7f, tx, ty;
++    int i;
++    for (i = 0; i < F.nt; i++) {
++        if (L <= 0.02f)
++            continue;
++        if (rchance(0.12f * L)) {
++            tip(i, &tx, &ty);
++            spawn(FLAME, tx + rrange(-2, 2), ty + rrange(0, 8), rrange(-8, 8) + F.wind * 0.3f,
++                  rrange(-60, -30), rrange(0.14f, 0.3f), 0, rrange(0.8f, 1.6f) * F.sS, rchance(0.12f));
++        }
++        if (rchance(0.05f * L) && F.nl < MAXL) {
++            Lick *l = &F.lk[F.nl++];
++            tip(i, &tx, &ty);
++            l->x = tx / PX; l->y = ty / PX; l->vx = rrange(-6, 6) + F.wind * 0.15f;
++            l->vy = rrange(-40, -24); l->s = rrange(0.9f, 1.7f) * F.sS; l->life = l->max = 0.26f;
++        }
++        if (rchance(0.008f * L * F.S))
++            spawn(EMBER, F.x + (F.tg[i].dx + rrange(-3, 3)) * PX, F.y - rrange(10, 24) * F.S,
++                  rrange(-30, 30) + F.wind * 0.4f, rrange(-120, -50), rrange(0.9f, 2.2f), 0, 1, 0);
++        if (rchance(0.004f * L)) {
++            tip(i, &tx, &ty);
++            spawn(SMOKE_K, tx, ty - 6, rrange(-5, 5) + F.wind * 0.5f, rrange(-34, -20),
++                  rrange(1.6f, 2.6f), F.smoke, rrange(1.6f, 2.8f) * F.sS, 0);
++        }
++    }
++    for (i = F.nl - 1; i >= 0; i--) {
++        Lick *l = &F.lk[i];
++        if ((l->life -= dt) <= 0) {
++            F.lk[i] = F.lk[--F.nl];
++            continue;
++        }
++        l->x += l->vx * dt + noisef(F.t * 8 + i, 3) * 0.15f;
++        l->y += l->vy * dt;
++    }
++}
++
++static void parts_update(float dt)
++{
++    int i;
++    double t = F.t;
++    for (i = F.np - 1; i >= 0; i--) {
++        Part *p = &F.ps[i];
++        if ((p->life -= dt) <= 0) {
++            Part q = *p;
++            F.ps[i] = F.ps[--F.np];
++            if (q.smokes)
++                spawn(SMOKE_K, q.x, q.y, q.vx * 0.6f, q.vy * 0.6f - 12, rrange(0.8f, 1.4f), 0, q.size * 0.7f, 0);
++            continue;
++        }
++        if (p->k == FLAME) {
++            p->vy -= 190 * dt;
++            p->vx += sinf((float)(t * 17) + p->seed) * 60 * dt;
++            p->vx -= p->vx * 5 * dt;
++            p->vy -= p->vy * 3.2f * dt;
++        } else if (p->k == SMOKE_K) {
++            p->vy -= 32 * dt;
++            p->vx += sinf((float)(t * 1.3) + p->seed) * 16 * dt;
++            p->vx -= p->vx * 1.6f * dt;
++            p->vy -= p->vy * 1.2f * dt;
++        } else {
++            p->vy += (-60 + sinf((float)(t * 3) + p->seed) * 40) * dt;
++            p->vx += cosf((float)(t * 2.3) + p->seed) * 90 * dt;
++            p->vx -= p->vx * 1.6f * dt;
++            p->vy -= p->vy * 1.6f * dt;
++        }
++        p->x += p->vx * dt;
++        p->y += p->vy * dt;
++    }
++}
++
++static void update(float dt)
++{
++    float k, kl;
++    F.t += dt;
++    F.lv = smoothf(0, 0.6f, (float)F.t);            /* lights, then burns on */
++    F.wind = 50 * noisef(F.t * 0.25, 11);           /* a slow sway */
++    k = 1 - expf(-dt * 10);
++    kl = 1 - expf(-dt * 7);
++    F.vx += (0 - F.vx) * k;
++    F.vy += (0 - F.vy) * k;
++    F.lean += (clampf((-F.vx + F.wind) / 520, -1.3f, 1.3f) - F.lean) * kl;
++    F.stretch += (clampf(F.vy / 900, -0.3f, 0.45f) - F.stretch) * kl;
++    shed(dt);
++    /* The bed: a flame and now and then smoke from a random cell (the
++     * original takes its smoke from the first cell, one box's corner). */
++    if (F.nb && rchance(0.7f * F.lv * F.gw / 40)) {
++        int i = (int)(rnext() * F.nb);
++        spawn(FLAME, F.bx[i] * PX, F.by[i] * PX, rrange(-10, 10), rrange(-80, -40),
++              rrange(0.16f, 0.3f), 0, rrange(1, 1.8f) * F.sS, 0);
++    }
++    if (F.nb && rchance(0.05f * F.lv)) {
++        int i = (int)(rnext() * F.nb);
++        spawn(SMOKE_K, F.bx[i] * PX, F.by[i] * PX - 8, rrange(-6, 6), rrange(-40, -20),
++              rrange(1.2f, 2), F.smoke, rrange(2, 3.2f), 0);
++    }
++    parts_update(dt);
++}
++
++static const float LAYERS[4][3] = { { 1, 1, 6 }, { 0.76f, 0.86f, 4 }, { 0.54f, 0.68f, 2 }, { 0.3f, 0.42f, 0 } };
++
++static void tongue(Px *buf, float x, float y, float h, float w, float sx, int n)
++{
++    int L, r, px;
++    if (h < 1)
++        return;
++    for (L = 0; L < 4; L++) {
++        float H = h * LAYERS[L][1];
++        uint32_t col = F.ramp[(int)LAYERS[L][2]];
++        for (r = 0; r <= H; r++) {
++            float u = r / fmaxf(1, H);
++            float half = w * LAYERS[L][0] * powf(1 - u, 0.85f) * fminf(1, (r + 1.5f) / 3.5f)
++                         + noisef(F.t * 9 + r * 0.45, n) * 0.5f;
++            float cx = x + sx * u * u * LAYERS[L][1] + noisef(F.t * 4 + r * 0.2, n + 7) * u * 1.1f;
++            if (half < 0.3f)
++                continue;
++            for (px = (int)lroundf(cx - half); px <= (int)lroundf(cx + half); px++)
++                px_set(buf, px, (int)lroundf(y - r), col);
++        }
++    }
++}
++
++static int far_first(const void *a, const void *b)
++{
++    float da = fabsf(F.tg[*(const int *)a].dx), db = fabsf(F.tg[*(const int *)b].dx);
++    return da < db ? 1 : da > db ? -1 : 0;
++}
++
++static void flames(Px *buf, Px *light)
++{
++    static int order[MAXT];
++    float fx = F.x / PX, fy = F.y / PX, fl, br;
++    int i, n = F.nt;
++
++    for (i = 0; i < F.nb; i++) {
++        float h = hashf(F.bx[i] * 73 + F.by[i] * 151, 5), T;
++        if (h > 0.2f)
++            continue;
++        T = clamp01(0.4f + 0.6f * noisef(F.t * (5 + h * 20), F.bx[i] * 7 + F.by[i])) * F.lv;
++        if (T > 0.45f) {
++            int idx = 2 + (int)floorf((1 - T) * 7);
++            px_set(buf, F.bx[i], F.by[i], F.heat[idx > 9 ? 9 : idx]);
++        }
++    }
++    for (i = 0; i < n; i++)
++        order[i] = i;
++    qsort(order, (size_t)n, sizeof order[0], far_first);
++    for (i = 0; i < n; i++) {
++        int j = order[i], m = SEED + j;
++        float h = height(j);
++        if (h < 1)
++            continue;
++        tongue(buf, fx + F.tg[j].dx, fy + F.tg[j].dy + 1, h,
++               F.tg[j].w * F.sS * (1 - 0.25f * fabsf(F.lean)),
++               noisef(F.t * 2.2 + m, m + 40) * 2 * F.S + F.lean * h * 0.9f - clampf(F.tg[j].dx * 0.25f, -2, 2),
++               m * 13);
++    }
++    for (i = 0; i < F.nl; i++) {
++        Lick *l = &F.lk[i];
++        float k = l->life / l->max, r = l->s * (0.4f + 0.6f * k);
++        px_disc(buf, l->x, l->y, r + 0.6f, k > 0.5f ? F.ramp[5] : F.ramp[6], 1);
++        if (k > 0.35f)
++            px_disc(buf, l->x, l->y - 0.3f, r * 0.6f, k > 0.7f ? F.ramp[2] : F.ramp[4], 1);
++    }
++    /* A long fire's glow: the original's every-fifth-tongue lights, spaced
++     * wider and dimmer, since a row of them adds up where one fire's don't. */
++    fl = flick(F.t);
++    br = 0.92f + 0.08f * sinf((float)(F.t * 2.1));
++    for (i = 2; i < n - 4; i += 10) {
++        px_glow(light, fx + F.tg[i].dx, fy + F.tg[i].dy - 10 * F.S, 50 * GL * F.sS * br, F.glow,
++                0.36f * fl * F.lv * 0.3f);
++        px_glow(light, fx + F.tg[i].dx, fy + F.tg[i].dy - 3, 16 * GL * F.sS, F.ramp[2],
++                0.26f * fl * F.lv * 0.4f);
++    }
++}
++
++static void parts_draw(Px *buf, Px *light, int smoke)
++{
++    int i;
++    for (i = 0; i < F.np; i++) {
++        Part *p = &F.ps[i];
++        float k = p->life / p->max, age = 1 - k, ax = p->x / PX, ay = p->y / PX;
++        if ((p->k == SMOKE_K) != smoke)
++            continue;
++        if (p->k == SMOKE_K) {
++            float r = p->size * (0.65f + fminf(1, age * 2.5f) * 0.45f + age * 0.4f);
++            float a = fminf(1, age * 12) * fminf(1, k * 2.4f) * 0.55f * 0.5f;   /* fainter over black */
++            uint32_t c = p->col ? mixc(p->col, rampc(F.smoke_ramp, 5, age), age)
++                                : rampc(F.smoke_ramp, 5, age * 1.05f);
++            px_disc(buf, ax, ay, r, c, a * 0.45f);
++            px_disc(buf, ax + r * 0.05f, ay + r * 0.06f, r * 0.74f, c, a * 0.62f);
++            if (age < 0.5f)
++                px_disc(buf, ax - r * 0.22f, ay - r * 0.3f, r * 0.5f, mixc(c, F.ramp[0], 0.12f),
++                        a * 0.4f * (1 - age * 2));
++        } else if (p->k == FLAME) {
++            float heat = fminf(0.999f, powf(age, 0.62f) + fmodf(p->seed, 1) * 0.1f);
++            int idx = (int)floorf(heat * 8);
++            float r;
++            uint32_t c;
++            if (idx > 7) idx = 7;
++            r = p->size * (0.55f + 0.45f * fminf(1, age * 7)) * (1 - age * 0.55f);
++            c = F.ramp[idx];
++            if (idx >= 7) {
++                px_disc(buf, ax, ay, r, c, fminf(1, k * 3) * 0.85f);
++            } else {
++                px_disc(buf, ax, ay, r, F.ramp[idx + 2 > 8 ? 8 : idx + 2], 1);
++                px_disc(buf, ax - r * 0.16f, ay - r * 0.22f, r * 0.78f, c, 1);
++                if (r > 1.6f) px_disc(buf, ax, ay - r * 0.9f, r * 0.42f, c, 1);
++                if (idx <= 3 && r > 1.8f)
++                    px_disc(buf, ax - r * 0.28f, ay - r * 0.34f, r * 0.36f, F.ramp[idx ? idx - 1 : 0], 1);
++                if (idx < 6) px_glow(light, ax, ay, r * 2.4f + 2, c, 0.18f * k);
++            }
++        } else {
++            uint32_t c = k > 0.5f ? (sinf((float)(F.t * 22) + p->seed * 3) > -0.2f ? F.ramp[2] : F.ramp[4])
++                         : k > 0.2f ? F.ramp[4] : F.ramp[6];
++            px_set(buf, (int)floorf(ax), (int)floorf(ay), c);
++            px_glow(light, ax, ay, 3, c, 0.3f * k);
++        }
++    }
++}
++
++/* ---- the caller's side -------------------------------------------------- */
++
++void fb_fire_reset(void)
++{
++    F.t = 0;
++    F.np = F.nl = 0;
++    F.acc = 0;
++#if defined(_WIN32)
++    F.last.QuadPart = 0;
++#endif
++}
++
++void fb_fire_frame(uint32_t *bits, int w, int h, int base,
++                   int hx0, int hy0, int hx1, int hy1)
++{
++    int pxs, gw, gh, steps = 0, gx, gy;
++    Px buf, light;
++
++    if (!bits || w < 16 || h < 16)
++        return;
++    if (base > h) base = h;
++    if (base < h / 4) base = h / 4;
++    if (!F.inited) {
++        init_colours();
++        F.rs = 1;
++        F.S = SIZE;
++        F.sS = sqrtf(SIZE);
++        F.inited = 1;
++    }
++    pxs = h / 180;
++    if (pxs < 2) pxs = 2;
++    gw = (w + pxs - 1) / pxs;
++    gh = base / pxs;                    /* the fuel's bottom row ends at base */
++    if ((gw != F.gw || gh != F.gh || pxs != F.pxs) && !place(gw, gh, pxs))
++        return;
++
++    /* Fixed 60 Hz steps up to now; after a stall, at most a tenth of a
++     * second's worth rather than a burst. */
++#if defined(_WIN32)
++    {
++        LARGE_INTEGER now;
++        QueryPerformanceCounter(&now);
++        if (!F.freq.QuadPart)
++            QueryPerformanceFrequency(&F.freq);
++        if (F.last.QuadPart)
++            F.acc += (double)(now.QuadPart - F.last.QuadPart) / (double)F.freq.QuadPart;
++        else
++            F.acc = STEP;
++        F.last = now;
++    }
++#else
++    F.acc += 1.0 / 30.0;
++#endif
++    if (F.acc > 0.1)
++        F.acc = 0.1;
++    while (F.acc >= STEP && steps < 6) {
++        update((float)STEP);
++        F.acc -= STEP;
++        steps++;
++    }
++
++    memset(F.color, 0, sizeof(uint32_t) * (size_t)gw * gh);
++    memset(F.light, 0, sizeof(uint32_t) * (size_t)gw * gh);
++    buf.w = light.w = gw;
++    buf.h = light.h = gh;
++    buf.d = F.color;
++    light.d = F.light;
++    parts_draw(&buf, &light, 1);
++    flames(&buf, &light);
++    parts_draw(&buf, &light, 0);
++
++    /* Over black, colour by its alpha plus the light, into the window's
++     * pixels (0x00RRGGBB) that are still black: the page stays on top. */
++    for (gy = 0; gy < gh; gy++) {
++        for (gx = 0; gx < gw; gx++) {
++            uint32_t c = F.color[gy * gw + gx], l = F.light[gy * gw + gx], pix;
++            float a = ch(c, 24) / 255.0f, r, g, b;
++            int x, y, x0 = gx * pxs, y0 = gy * pxs, x1 = x0 + pxs, y1 = y0 + pxs;
++            if (!(c >> 24) && !(l & 0xFFFFFFu))
++                continue;
++            r = ch(c, 0) * a + ch(l, 0);
++            g = ch(c, 8) * a + ch(l, 8);
++            b = ch(c, 16) * a + ch(l, 16);
++            pix = (uint32_t)(r > 255 ? 255 : r) << 16 | (uint32_t)(g > 255 ? 255 : g) << 8
++                | (uint32_t)(b > 255 ? 255 : b);
++            if (!pix)
++                continue;
++            if (x1 > w) x1 = w;
++            if (y1 > base) y1 = base;
++            for (y = y0; y < y1; y++) {
++                uint32_t *row = bits + (size_t)y * w;
++                int in_hole = y >= hy0 && y < hy1;
++                for (x = x0; x < x1; x++)
++                    if (!(row[x] & 0xF8F8F8u) && !(in_hole && x >= hx0 && x < hx1))
++                        row[x] = pix;
++            }
++        }
++    }
++}
+diff --git a/src/video/fb_fire.h b/src/video/fb_fire.h
+new file mode 100644
+index 0000000..0626ffc
+--- /dev/null
++++ b/src/video/fb_fire.h
+@@ -0,0 +1,19 @@
++/**
++ * The launcher's pixel fire (fb_fire.c), after Sprite Fusion's fire.ts (MIT).
++ */
++#ifndef FB_FIRE_H
++#define FB_FIRE_H
++
++#include <stdint.h>
++
++/* Steps the fire to now and paints it into the w x h pixels (0x00RRGGBB, as
++ * GDI leaves them) that are still black, burning up from the row base and
++ * leaving the rectangle hx0,hy0 - hx1,hy1 alone (a panel; empty for none).
++ * Call once per launcher frame. */
++void fb_fire_frame(uint32_t *bits, int w, int h, int base,
++                   int hx0, int hy0, int hx1, int hy1);
++
++/* Starts it over: it lights again from nothing at the next frame. */
++void fb_fire_reset(void);
++
++#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..9add7d7 100644
+index cee70c0..c819a72 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,89 @@
@@ -14441,7 +15131,7 @@ index cee70c0..9add7d7 100644
  /* Which keys are down, for the pad stand-in in src/input: this window
   * records them in the shared key table (src/input/keyboard.c).
   *
-@@ -38,15 +99,23 @@
+@@ -38,15 +99,24 @@
   * is the thing that receives the keys, so that is what has to remember
   * them. */
  #include "keyboard.h"   /* src/input */
@@ -14452,6 +15142,7 @@ index cee70c0..9add7d7 100644
 -#include "../nv2a/nv2a_mmio_hook.h"
 +#include "pace_stats.h"
 +#include "fb_shader.h"
++#include "fb_fire.h"
 +#include "recomp_exit_hook.h"
 +extern int  xbox_PathHasIntroMovies(void);
 +extern void xbox_PathSetSkipIntros(int on);
@@ -14470,7 +15161,7 @@ index cee70c0..9add7d7 100644
  static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
  static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  
-@@ -65,68 +134,119 @@ static uint32_t     *s_present[2];
+@@ -65,68 +135,119 @@ static uint32_t     *s_present[2];
  static LONG          s_present_idx = -1;   /* -1 until the first flip */
  static SRWLOCK       s_present_lock = SRWLOCK_INIT;
  
@@ -14651,7 +15342,7 @@ index cee70c0..9add7d7 100644
  }
  
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
-@@ -161,6 +281,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -161,6 +282,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
  
      if (!s_fb_running || !fb_va || !pitch)
          return;
@@ -14660,7 +15351,7 @@ index cee70c0..9add7d7 100644
      if (getenv("RECOMP_FB_VA"))
          return;                       /* pinned: leave the old path alone */
      AcquireSRWLockExclusive(&s_present_lock);
-@@ -201,16 +323,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -201,16 +324,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
              memset(dst, 0, (size_t)s_fb_width * 4);
          }
      }
@@ -14685,7 +15376,7 @@ index cee70c0..9add7d7 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,68 +369,918 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,68 +370,927 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -14737,6 +15428,7 @@ index cee70c0..9add7d7 100644
 +    int  square;            /* [input] square_stick: full diagonals, as on the Duke */
 +    int  playstation;       /* [input] playstation: XBOX_PS_OFF, _ON or _AUTO */
 +    int  volume;            /* [audio] volume: master volume, 0 to 100 */
++    int  title_fire;        /* [display] title_fire: the launcher's pixel fire (fb_fire.c) */
 +    int  skip_intros;       /* [game] skip_intros: the game's intro movies stay unplayed */
 +    int  focus_pause;       /* the game and its sound wait while the window is in the background */
 +    int  gpu;               /* the GPU back end draws (RECOMP_PB_BACKEND=d3d11) */
@@ -15021,6 +15713,7 @@ index cee70c0..9add7d7 100644
 +    c->playstation = !_stricmp(buf, "on") || !strcmp(buf, "1") ? XBOX_PS_ON
 +                      : !_stricmp(buf, "off") || !strcmp(buf, "0") ? XBOX_PS_OFF
 +                      : XBOX_PS_AUTO;
++    c->title_fire = cfg_int("RECOMP_TITLE_FIRE", "title_fire", 1) != 0;
 +    c->volume = cfg_int_in("audio", "RECOMP_VOLUME", "volume", 100);
 +    if (c->volume < 0) c->volume = 0;
 +    if (c->volume > 100) c->volume = 100;
@@ -15108,6 +15801,13 @@ index cee70c0..9add7d7 100644
 +enum { LAUNCHER_OFF, LAUNCHER_CARD, LAUNCHER_SETTINGS };
 +static volatile LONG s_launcher;
 +static int           s_launcher_used;   /* it ran: draw black until a frame */
++/* The title fire (fb_fire.c): the page as last drawn, before the fire, so a
++ * fire frame only copies it back; where the fire's fuel line sits; and the
++ * 30 Hz tick that asks for a fire frame. */
++static uint32_t     *s_page;
++static int           s_page_w, s_page_h, s_fire_base;
++static RECT          s_fire_hole;       /* the settings panel: no fire inside */
++static volatile int  s_fire_tick;
 +static HANDLE        s_launcher_play;   /* set when Play is chosen */
 +static char          s_launcher_version[48];
 +
@@ -15649,7 +16349,7 @@ index cee70c0..9add7d7 100644
          xbox_InputKeySet((int)w, 1);
          /* A Shift, Ctrl or Alt is also its side's key, for bindings to
           * "lshift" and the like; wParam stays the either-side one. */
-@@ -348,11 +1326,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -348,11 +1336,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
  
      /* Mouse buttons go in the same table, for bindings that name them.
       * Capturing the mouse while one is down delivers its release even
@@ -15669,7 +16369,7 @@ index cee70c0..9add7d7 100644
          {
              int down = 0;
              int vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
-@@ -369,6 +1354,14 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -369,6 +1364,14 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      case WM_KILLFOCUS:
          xbox_InputKeysClear();
          return 0;
@@ -15684,7 +16384,7 @@ index cee70c0..9add7d7 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,99 +1447,2906 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,99 +1457,2962 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -15743,7 +16443,7 @@ index cee70c0..9add7d7 100644
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_FOCUSPAUSE, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
 +       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO,
-+       OV_PSPADS, OV_VOLUME, OV_ITEMS };
++       OV_PSPADS, OV_VOLUME, OV_FIRE, OV_ITEMS };
 +#define OV_MAX_ROWS 24
  
 -static DWORD WINAPI fb_thread(LPVOID unused)
@@ -16074,6 +16774,7 @@ index cee70c0..9add7d7 100644
 +            rows[n++] = OV_FOCUSPAUSE;
 +            if (xbox_PathHasIntroMovies())
 +                rows[n++] = OV_SKIPINTRO;
++            rows[n++] = OV_FIRE;
 +            rows[n++] = OV_DEFAULTS;
 +            rows[n++] = OV_BACK;
 +            return n;
@@ -16153,7 +16854,7 @@ index cee70c0..9add7d7 100644
 +        "Frame generation", "FPS counter", "Rumble", "Stick dead zone", "Pause in background", "Take screenshot",
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Resume",
 +        "Play", "Settings", "Back", "Refresh rate", "Restore defaults", "Shader", "Square stick", "Skip intro movies",
-+        "PlayStation pads", "Master volume"
++        "PlayStation pads", "Master volume", "Title fire"
 +    };
 +    if (s_gpu_pending < 0)
 +        s_gpu_pending = s_cfg.gpu;
@@ -16214,6 +16915,7 @@ index cee70c0..9add7d7 100644
 +    case OV_RUMBLE:     snprintf(value, n, "%s", xbox_InputGetRumble() ? "On" : "Off"); break;
 +    case OV_SQUARE:     snprintf(value, n, "%s", xbox_InputGetSquareStick() ? "On" : "Off"); break;
 +    case OV_SKIPINTRO:  snprintf(value, n, "%s", xbox_PathGetSkipIntros() ? "On" : "Off"); break;
++    case OV_FIRE:       snprintf(value, n, "%s", s_cfg.title_fire ? "On" : "Off"); break;
 +    case OV_PSPADS: {
 +        int m = xbox_InputGetPlayStation();
 +        snprintf(value, n, "%s", m == XBOX_PS_ON ? "On" : m == XBOX_PS_OFF ? "Off" : "Auto");
@@ -16267,7 +16969,8 @@ index cee70c0..9add7d7 100644
 +        "Stretches the stick\'s diagonals to the corners, as on the original Xbox pad. For games that run faster on a diagonal.",
 +        "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play.",
 +        "DualShock 4 and DualSense, by USB or Bluetooth. Auto ignores them while an Xbox pad (or Steam Input, DS4Windows) is connected.",
-+        "The volume of everything the game plays: music, effects and movies."
++        "The volume of everything the game plays: music, effects and movies.",
++        "The pixel fire along the bottom of this screen and the title card."
 +    };
 +    return i >= 0 && i < OV_ITEMS ? help[i] : NULL;
 +}
@@ -16316,6 +17019,7 @@ index cee70c0..9add7d7 100644
 +    ok &= WritePrivateProfileStringA("display", "shader", fb_shader_get()[0] ? fb_shader_get() : "off", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "pause_on_focus_loss", s_cfg.focus_pause ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "frame_gen", frame_gen_name(s_cfg.frame_gen), s_ini);
++    ok &= WritePrivateProfileStringA("display", "title_fire", s_cfg.title_fire ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("input", "rumble", xbox_InputGetRumble() ? "1" : "0", s_ini);
 +    snprintf(v, sizeof v, "%d", xbox_InputGetDeadZone());
 +    ok &= WritePrivateProfileStringA("input", "deadzone", v, s_ini);
@@ -16469,6 +17173,9 @@ index cee70c0..9add7d7 100644
 +        if (s_cfg.volume > 100) s_cfg.volume = 100;
 +        volume_apply();
 +        break;
++    case OV_FIRE:
++        s_cfg.title_fire = !s_cfg.title_fire;
++        break;
 +    case OV_SKIPINTRO:
 +        s_cfg.skip_intros = !xbox_PathGetSkipIntros();
 +        xbox_PathSetSkipIntros(s_cfg.skip_intros);
@@ -16551,6 +17258,7 @@ index cee70c0..9add7d7 100644
 +        focus_pause_update();
 +        s_cfg.skip_intros = d.skip_intros;
 +        xbox_PathSetSkipIntros(d.skip_intros);
++        s_cfg.title_fire = d.title_fire;
 +        break;
 +    }
 +    ov_status("This tab is back to its defaults");
@@ -17118,6 +17826,12 @@ index cee70c0..9add7d7 100644
 +
 +    menu_w = fh * 12;
 +    top = ch * 52 / 100;
++    if (s_cfg.title_fire) {
++        /* The fire burns above the footer: the version, prompts and mark. */
++        s_fire_base = ch - fh * 2 - fh / 4;
++        if (s_mark.dc && ch - fh / 2 - ch / 9 - fh / 4 < s_fire_base)
++            s_fire_base = ch - fh / 2 - ch / 9 - fh / 4;
++    }
 +    s_ov.nhit = 0;
 +    s_ov.ntab_hit = 0;
 +    for (i = 0; i < n; i++) {
@@ -17173,8 +17887,20 @@ index cee70c0..9add7d7 100644
 +
 +    if (cw < 1 || ch < 1)
 +        return 0;
-+    if (!s_ov.dirty && s_ov.dc && s_ov.w == cw && s_ov.h == ch)
++    if (!s_ov.dirty && s_ov.dc && s_ov.w == cw && s_ov.h == ch) {
++        /* Only the title fire moved: the page as last drawn, the fire anew. */
++        if (s_fire_tick && s_launcher && s_cfg.title_fire && s_page
++            && s_page_w == cw && s_page_h == ch) {
++            s_fire_tick = 0;
++            memcpy(s_ov.bits, s_page, (size_t)cw * ch * 4);
++            fb_fire_frame(s_ov.bits, cw, ch, s_fire_base, s_fire_hole.left, s_fire_hole.top,
++                          s_fire_hole.right, s_fire_hole.bottom);
++            for (k = 0; k < cw * ch; k++)
++                s_ov.bits[k] |= 0xFF000000u;
++            return 1;
++        }
 +        return 0;
++    }
 +    if (!s_ov.dc || s_ov.w != cw || s_ov.h != ch) {
 +        BITMAPINFO bi;
 +        if (s_ov.dc) {
@@ -17229,6 +17955,8 @@ index cee70c0..9add7d7 100644
 +        RECT all;
 +        SetRect(&all, 0, 0, cw, ch);
 +        ov_fill(&all, RGB(0, 0, 0));
++        s_fire_base = ch;                   /* the card puts it above its footer */
++        SetRectEmpty(&s_fire_hole);
 +        if (s_launcher == LAUNCHER_CARD)
 +            launcher_card(cw, ch);
 +    } else if (s_cfg.fps_counter && s_ov.fps[0]) {
@@ -17251,6 +17979,8 @@ index cee70c0..9add7d7 100644
 +        ph = bar + row * 3 / 2 + tab_h + pad / 2 + row * nmax + pad / 2 + help_h + row * 3 / 2;
 +        SetRect(&p, (cw - pw) / 2, (ch - ph) / 2, (cw + pw) / 2, (ch - ph) / 2 + ph);
 +        ov_fill(&p, s_th.panel);
++        if (s_launcher)
++            s_fire_hole = p;
 +
 +        /* The logo, on its own ground like the art itself, scaled to its column. */
 +        if (lw) {
@@ -17364,6 +18094,23 @@ index cee70c0..9add7d7 100644
 +        s_ov.rects[s_ov.nrects++] = p;
 +    }
 +    GdiFlush();
++    /* The title fire burns in what the page left black. The page is kept
++     * first, so the fire's next frames only copy it back. */
++    if (s_launcher && s_cfg.title_fire) {
++        if (s_page_w != cw || s_page_h != ch || !s_page) {
++            uint32_t *pg = (uint32_t *)realloc(s_page, (size_t)cw * ch * 4);
++            if (pg) {
++                s_page = pg;
++                s_page_w = cw;
++                s_page_h = ch;
++            }
++        }
++        if (s_page && s_page_w == cw && s_page_h == ch)
++            memcpy(s_page, s_ov.bits, (size_t)cw * ch * 4);
++        fb_fire_frame(s_ov.bits, cw, ch, s_fire_base, s_fire_hole.left, s_fire_hole.top,
++                      s_fire_hole.right, s_fire_hole.bottom);
++        s_fire_tick = 0;
++    }
 +    SelectObject(s_ov.dc, oldf);
 +    DeleteObject(font);
 +    DeleteObject(bold);
@@ -18525,6 +19272,15 @@ index cee70c0..9add7d7 100644
 +    HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
 +
 +    GetClientRect(hwnd, &cr);
++    /* The launcher covers the whole window: painted alone, so the frame
++     * under it never shows between the two (the title fire redraws it 30
++     * times a second, and that flickered). */
++    if (s_launcher && ov_visible()) {
++        ov_prepare(cr.right, cr.bottom);
++        if (s_ov.dc)
++            BitBlt(hdc, 0, 0, cr.right, cr.bottom, s_ov.dc, 0, 0, SRCCOPY);
++        return;
++    }
 +    fit_rect(cr.right, cr.bottom, &x, &y, &w, &h);
 +    /* The bars around the picture, not the picture: no flicker. */
 +    SetRect(&bar, 0, 0, cr.right, y);               FillRect(hdc, &bar, black);
@@ -18662,7 +19418,7 @@ index cee70c0..9add7d7 100644
  
      memset(&bi, 0, sizeof(bi));
      bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-@@ -557,37 +4357,197 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -557,37 +4423,209 @@ static DWORD WINAPI fb_thread(LPVOID unused)
      bi.bmiHeader.biCompression = BI_RGB;
  
      s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
@@ -18721,6 +19477,18 @@ index cee70c0..9add7d7 100644
 +                ov_key(hwnd, (int)k);
 +            ov_poll_pad(hwnd);
 +            display_keep_tick(hwnd);
++            /* The title fire: a new picture 30 times a second. */
++            if (s_launcher && s_cfg.title_fire) {
++                static LARGE_INTEGER freq, last;
++                LARGE_INTEGER now;
++                if (!freq.QuadPart)
++                    QueryPerformanceFrequency(&freq);
++                QueryPerformanceCounter(&now);
++                if (now.QuadPart - last.QuadPart >= freq.QuadPart / 30) {
++                    last = now;
++                    s_fire_tick = 1;
++                }
++            }
 +            if (s_ov_open && s_ov.status_until
 +                && (LONG)(s_ov.status_until - GetTickCount()) <= 0) {
 +                s_ov.status_until = 0;          /* back to the key hints */
@@ -18829,7 +19597,7 @@ index cee70c0..9add7d7 100644
 +            }
 +        }
 +        fresh = fg_on || (gpu_live ? gpu_new : s_flips != last_flips) || grid_repeat
-+                || resized || s_ov.dirty
++                || resized || s_ov.dirty || s_fire_tick
 +                || xbox_PvideoChangeCount() != last_pvideo  /* a movie frame */
 +                || s_present_idx < 0 || GetTickCount() - last_draw >= 100;
 +        if (have && fresh) {
@@ -18875,7 +19643,7 @@ index cee70c0..9add7d7 100644
          }
          {
              /* One dump a few seconds in, so the title has had time to render
-@@ -599,45 +4559,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +4637,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -18991,7 +19759,7 @@ index cee70c0..9add7d7 100644
      return 0;
  }
  
-@@ -645,7 +4655,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +4733,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -19000,7 +19768,7 @@ index cee70c0..9add7d7 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +4666,44 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +4744,45 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
@@ -19024,6 +19792,7 @@ index cee70c0..9add7d7 100644
 +    s_launcher_used = 1;
 +    s_ov.sel = 0;
 +    s_ov.dirty = 1;
++    fb_fire_reset();
 +    InterlockedExchange(&s_launcher, LAUNCHER_CARD);
 +    fprintf(stderr, "  [FBWIN] launcher: title card\n");
 +    xbox_FramebufferWindowStart();

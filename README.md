@@ -264,6 +264,8 @@ If you want to poke at the code, start with
 - apexJCL's [xboxrecomp fork](https://github.com/apexJCL/xboxrecomp), for showing
   how to run those on Direct3D 11
 - AMD's FidelityFX CAS and FSR
+- Hugo Duprez's fire effect from [Sprite Fusion](https://www.spritefusion.com),
+  for the fire on the title card
 - A professional coder's input throughout
 
 Licences and details for all of these are in [NOTICE](NOTICE).

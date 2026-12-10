@@ -34,6 +34,12 @@ under its own header: crt-lottes (public domain, Timothy Lottes), crt-hyllian
 (MIT, Hyllian), fsr (Unlicense; ffx_a.h and ffx_fsr1.h MIT, AMD). See
 assets/shaders/README.txt.
 
+The pixel fire on the title card (src/video/fb_fire.c in
+patches/xboxrecomp-local.patch) is ported from Sprite Fusion's fire effect,
+fire.ts, MIT, Copyright (c) 2026 Hugo Duprez. The full licence text is in
+xboxrecomp's NOTICE (licenses/xboxrecomp-NOTICE.txt in release downloads):
+  https://www.spritefusion.com
+
 The present-time sharpening pass in patches/xboxrecomp-local.patch
 (src/video/fb_present.c) is adapted from AMD FidelityFX CAS (ffx_cas.h), MIT:
   https://github.com/GPUOpen-Effects/FidelityFX-CAS

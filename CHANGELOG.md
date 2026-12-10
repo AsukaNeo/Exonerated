@@ -3,6 +3,12 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
+## Unreleased
+
+- **A pixel fire** burns along the bottom of the title card and its settings
+  screen. It's light on the CPU, and "Title fire" on the System tab turns it
+  off. Ported from Sprite Fusion's fire effect by Hugo Duprez (MIT).
+
 ## 1.1.0 (2026-12-02)
 
 PlayStation controllers, a master volume, and a newer toolkit.
