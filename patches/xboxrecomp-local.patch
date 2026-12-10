@@ -338,7 +338,7 @@ index 3a3996f..115f6fe 100644
  static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
      (void)as;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 2f74341..118bc3c 100644
+index 2f74341..52c55dc 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
 @@ -73,6 +73,10 @@ static const struct {
@@ -418,25 +418,150 @@ index 2f74341..118bc3c 100644
                  set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE + ssl_index,
                                    NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
              }
-@@ -1797,6 +1804,9 @@ static void vp_trace_positions(MCPXAPUState *d)
+@@ -1797,6 +1804,126 @@ static void vp_trace_positions(MCPXAPUState *d)
      }
  }
  
 +/* [ap3] voice-list cycles cut short by the revisit guard */
 +volatile long apu_ap3_cycles;
++/* Voices that fell out of their list. DirectSound's idle-voice routine
++ * (JSRF sub_001A2E2E) unlinks a stopped buffer's voices by its own idea of
++ * the list order and links each removed voice to itself. Its order runs
++ * ahead of the hardware's: a buffer started while the front end is trapped
++ * is in DirectSound's list at once, but its VOICE_ON waits in the method
++ * queue (mcpx_apu_vp_write). If the routine removes the voice behind such a
++ * buffer, it writes the new voice's link, which nothing points at yet; the
++ * voice really before the removed one keeps pointing at it, the queued
++ * VOICE_ON then puts the new voice on top, and every voice after the removed
++ * one is cut off. The walk's self-link repair ends the loop but cannot know
++ * where the rest went, so they stay out: never processed, never idle, never
++ * trapped, and DirectSound waits on them for ever (JSRF froze after minutes
++ * of play, voice 0x52 active in no list). A voice the walk saw in a list,
++ * missing from it for two frames in a row while the front end runs, and not
++ * removed by DirectSound (removed ones link to themselves, active or not)
++ * is put back at the end of its list, a lost chain whole and in its own
++ * order. RECOMP_APU_ORPHANS=0 leaves them out. */
++static int8_t  s_last_list[MCPX_HW_MAX_VOICES];   /* list the walk last saw a voice in, -1 none */
++static uint8_t s_orphan_frames[MCPX_HW_MAX_VOICES];
++static int     s_orphan_fix = -1;
++
++static void vp_orphans_reset(void)
++{
++    memset(s_last_list, 0xFF, sizeof(s_last_list));
++    memset(s_orphan_frames, 0, sizeof(s_orphan_frames));
++}
++
++static uint16_t vp_link(MCPXAPUState *d, uint16_t v)
++{
++    return (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
++                                    NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
++}
++
++static void vp_orphans(MCPXAPUState *d, const bool *seen)
++{
++    static unsigned relinked;
++    bool lost[MCPX_HW_MAX_VOICES] = {0}, pointed[MCPX_HW_MAX_VOICES] = {0};
++    int any = 0;
++
++    if (s_orphan_fix < 0) {
++        const char *e = getenv("RECOMP_APU_ORPHANS");
++        s_orphan_fix = !(e && e[0] == '0');
++        vp_orphans_reset();
++    }
++    if (!s_orphan_fix)
++        return;
++    AcquireSRWLockExclusive(&s_fe_lock);
++    if (fe_trapped(d)) {
++        /* DirectSound's routine may be halfway through its links. */
++        ReleaseSRWLockExclusive(&s_fe_lock);
++        return;
++    }
++    /* Lost: walked before, missing for two frames, and not linked to itself.
++     * DirectSound links every voice it takes out to itself -- all of a
++     * stopped buffer's voices, the ones still active too -- so those stay
++     * out. */
++    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
++        if (seen[v] || s_last_list[v] < 0) {
++            s_orphan_frames[v] = 0;
++            continue;
++        }
++        if (vp_link(d, (uint16_t)v) == v) {
++            s_last_list[v] = -1;
++            s_orphan_frames[v] = 0;
++            continue;
++        }
++        if (s_orphan_frames[v] < 2 && ++s_orphan_frames[v] < 2)
++            continue;
++        lost[v] = true;
++        any = 1;
++    }
++    if (any)
++        for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
++            uint16_t n = lost[v] ? vp_link(d, (uint16_t)v) : 0xFFFF;
++            if (n < MCPX_HW_MAX_VOICES && lost[n] && s_last_list[n] == s_last_list[v])
++                pointed[n] = true;
++        }
++    /* Each lost chain goes back whole, in its own link order, after the end
++     * of its list: DirectSound's routine reads the order the voices were in,
++     * and putting them back one by one turned a chain round, so the next
++     * stop unlinked the wrong voice again. */
++    for (int head = 0; any && head < MCPX_HW_MAX_VOICES; head++) {
++        int list = s_last_list[head];
++        uint16_t t, tail = 0xFFFF, v, last = 0xFFFF;
++        int i, n = 0;
++
++        if (!lost[head] || pointed[head])
++            continue;
++        t = (uint16_t)d->regs[voice_list_regs[list].top];
++        for (i = 0; t != 0xFFFF && i < MCPX_HW_MAX_VOICES; i++) {
++            tail = t;
++            t = vp_link(d, t);
++        }
++        if (t != 0xFFFF)
++            continue;                       /* a loop for the walk to mend first */
++        if (tail == 0xFFFF)
++            d->regs[voice_list_regs[list].top] = (uint16_t)head;
++        else
++            voice_set_mask(d, tail, NV_PAVS_VOICE_TAR_PITCH_LINK,
++                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, (uint32_t)head);
++        for (v = (uint16_t)head; v < MCPX_HW_MAX_VOICES && lost[v]
++                                 && s_last_list[v] == list; v = vp_link(d, v)) {
++            lost[v] = false;
++            s_orphan_frames[v] = 0;
++            last = v;
++            n++;
++        }
++        if (v != 0xFFFF)                    /* ends in a voice still listed, or one taken out */
++            voice_set_mask(d, last, NV_PAVS_VOICE_TAR_PITCH_LINK,
++                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
++        if (++relinked <= 20)
++            fprintf(stderr, "[APU] list %d: %d voice(s) from %04X to %04X fell out of"
++                            " the list: put back after %04X (%u)\n",
++                    list, n, head, last, tail, relinked);
++    }
++    ReleaseSRWLockExclusive(&s_fe_lock);
++}
 +
  void mcpx_apu_vp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
  {
-@@ -1814,6 +1824,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1804,6 +1931,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+      * after the voice trapped last time. */
+     uint16_t first_idle = 0xFFFF, next_idle = 0xFFFF;
+     bool past_last = d->vp.idle_trap_last == 0xFFFF;
++    bool seen[MCPX_HW_MAX_VOICES] = {0};    /* walked this frame (vp_orphans) */
+ 
+     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+ 
+@@ -1814,6 +1942,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          next = voice_list_regs[list].next;
  
          d->regs[current] = d->regs[top];
-+        uint32_t seen[(MCPX_HW_MAX_VOICES + 31) / 32] = { 0 };   /* [ap3] */
++        uint32_t ap3_seen[(MCPX_HW_MAX_VOICES + 31) / 32] = { 0 };   /* [ap3] */
          uint16_t prev = 0xFFFF;
  
          for (int i = 0; d->regs[current] != 0xFFFF; i++) {
-@@ -1823,6 +1834,20 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1823,6 +1952,22 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              }
  
              uint16_t v = (uint16_t)d->regs[current];
@@ -445,18 +570,68 @@ index 2f74341..118bc3c 100644
 +             * the movie). Walking on until the 256-entry cap processes the
 +             * cycle over and over under d->lock; stop at the revisit. */
 +            if (v < MCPX_HW_MAX_VOICES) {
-+                if (seen[v >> 5] & (1u << (v & 31))) {
++                if (ap3_seen[v >> 5] & (1u << (v & 31))) {
 +                    long c = ++apu_ap3_cycles;
 +                    if (c <= 5)
 +                        fprintf(stderr, "[APU-LOOP] list %d revisits voice %u after %d (cycle %ld)\n",
 +                                list, (unsigned)v, i, c);
 +                    break;
 +                }
-+                seen[v >> 5] |= 1u << (v & 31);
++                ap3_seen[v >> 5] |= 1u << (v & 31);
++                seen[v] = true;
++                s_last_list[v] = (int8_t)list;
 +            }
              d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
              bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+@@ -1838,11 +1983,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+              * reached, the idle voices behind it never reported, and the
+              * title spun waiting on one of them (JSRF froze after minutes of
+              * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
+-             * cut out of the list here, as the routine meant; an active one
+-             * ends the walk. */
++             * cut out of the list here, as the routine meant, active or
++             * not: the routine takes out all of a stopped buffer's voices,
++             * the ones still active too, and ending the walk at an active
++             * one cut off the voices behind it for good, the one the title
++             * waited on among them (JSRF froze, 3D list 7 -> 3 -> 3, idle
++             * 0x21 behind 3 never reached). vp_orphans puts those back. */
+             if (d->regs[next] == v) {
+                 d->regs[next] = 0xFFFF;
+-                if (idle) {
++                {
+                     static unsigned healed;
+                     AcquireSRWLockExclusive(&s_fe_lock);
+                     if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+@@ -1854,9 +2003,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+                                            NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                                            0xFFFF);
+                         if (++healed <= 20)
+-                            fprintf(stderr, "[APU] list %d: idle voice %04X links to itself"
++                            fprintf(stderr, "[APU] list %d: %s voice %04X links to itself"
+                                             " but is still listed after %04X: unlinked (%u)\n",
+-                                    list, v, prev, healed);
++                                    list, idle ? "idle" : "active", v, prev, healed);
+                     }
+                     ReleaseSRWLockExclusive(&s_fe_lock);
+                     break;
+@@ -1881,6 +2030,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+         }
+     }
+ 
++    vp_orphans(d, seen);
++
+     /* One trap at a time: a second idle voice in the same frame would
+      * overwrite FEDECPARAM before the ISR has read the first; the rest trap
+      * on later frames, once the ISR has resumed the front end. Each frame
+@@ -1969,6 +2120,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
+     memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+     d->vp.idle_trap_last = 0xFFFF;
++    vp_orphans_reset();
+     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+         hrtf_filter_init(&d->vp.filters[v].hrtf);
+     }
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
 index b1df825..652d778 100644
 --- a/src/apu/apu_xaudio2.c
@@ -9106,7 +9281,7 @@ index 0000000..e27083f
 +#endif
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..cdd7980 100644
+index fa82d87..fc100f1 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -45,6 +45,9 @@
@@ -9306,7 +9481,18 @@ index fa82d87..cdd7980 100644
          /* The clear covers CLEAR_RECT, not the surface clip: SSX 3 clears
           * its 128x128 shadow maps whole but draws them through a 124x124
           * clip, and samples them clamped -- the ring the clip leaves must be
-@@ -959,12 +1080,12 @@ static void clear_surface(uint32_t param)
+@@ -941,9 +1062,7 @@ static void clear_surface(uint32_t param)
+         uint32_t sh = 1u << ((s_gpu.format >> 24) & 0xF);
+         uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
+         uint32_t y0 = s_gpu.clip_y, y1 = s_gpu.clip_y + s_gpu.clip_h;
+-        uint16_t v16 = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
+-                                | ((s_gpu.clear_color >> 5) & 0x07E0)
+-                                | ((s_gpu.clear_color >> 3) & 0x001F));
++        uint16_t v16 = (uint16_t)s_gpu.clear_color;   /* packed R5G6B5 (see below) */
+         if ((s_gpu.clear_rect_set & 3) == 3) {
+             x0 = s_gpu.clear_rect_h & 0xFFFF; x1 = (s_gpu.clear_rect_h >> 16) + 1;
+             y0 = s_gpu.clear_rect_v & 0xFFFF; y1 = (s_gpu.clear_rect_v >> 16) + 1;
+@@ -959,21 +1078,21 @@ static void clear_surface(uint32_t param)
                      ((uint16_t *)base)[i] = v16;
              }
      } else
@@ -9322,19 +9508,24 @@ index fa82d87..cdd7980 100644
 +            for (x = 0; x < cx1 - cx0; x++)
                  p[x] = s_gpu.clear_color;
          } else if (bpp == 2) {
-             /* The clear value is always given as A8R8G8B8; a 16-bit surface
-@@ -972,8 +1093,8 @@ static void clear_surface(uint32_t param)
-             uint16_t v = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
-                                   | ((s_gpu.clear_color >> 5) & 0x07E0)
-                                   | ((s_gpu.clear_color >> 3) & 0x001F));
+-            /* The clear value is always given as A8R8G8B8; a 16-bit surface
+-             * takes the same colour reduced to 5:6:5. */
+-            uint16_t v = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
+-                                  | ((s_gpu.clear_color >> 5) & 0x07E0)
+-                                  | ((s_gpu.clear_color >> 3) & 0x001F));
 -            uint16_t *p = (uint16_t *)row + s_gpu.clip_x;
 -            for (x = 0; x < s_gpu.clip_w; x++)
++            /* The clear value is in the surface's own format: a 16-bit
++             * surface gets it packed as R5G6B5 (upstream #410: Raw 2 clears
++             * its ring-mat light map with 0x0000FFFF = white; reduced from
++             * A8R8G8B8 it was cyan). */
++            uint16_t v = (uint16_t)s_gpu.clear_color;
 +            uint16_t *p = (uint16_t *)row + cx0;
 +            for (x = 0; x < cx1 - cx0; x++)
                  p[x] = v;
          }
      }
-@@ -1160,6 +1281,79 @@ static uint32_t linear_twin(uint32_t fmt)
+@@ -1160,6 +1279,79 @@ static uint32_t linear_twin(uint32_t fmt)
  static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word);
  
  /* Sample texel (u, v) of stage texture `t`; `face` offsets a cube map. */
@@ -9414,7 +9605,7 @@ index fa82d87..cdd7980 100644
  static int sample_tex(const Texture *t, uint32_t face_offset,
                        uint32_t u, uint32_t v, uint32_t *argb)
  {
-@@ -1210,10 +1404,8 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
+@@ -1210,10 +1402,8 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
          if (cache[slot].key != key || cache[slot].fmt != fmt
              || cache[slot].raw[0] != raw[0] || cache[slot].raw[1] != raw[1]) {
              uint32_t i;
@@ -9427,7 +9618,7 @@ index fa82d87..cdd7980 100644
              cache[slot].key = key;
              cache[slot].fmt = fmt;
              cache[slot].raw[0] = raw[0];
-@@ -2398,6 +2590,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2398,6 +2588,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  #define NV_ZBUF_H 1024
  static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
  static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
@@ -9435,7 +9626,7 @@ index fa82d87..cdd7980 100644
  static int s_zbuf_next;
  
  /* The depth at (x, y) of the depth buffer at `addr` (resolved), and its bits,
-@@ -2468,24 +2661,44 @@ static float *zbuf_current(int create)
+@@ -2468,24 +2659,44 @@ static float *zbuf_current(int create)
  }
  
  static void zbuf_clear(void)
@@ -9490,7 +9681,7 @@ index fa82d87..cdd7980 100644
      default:    return 1;
      }
  }
-@@ -2543,6 +2756,23 @@ static uint32_t tex_face_stride(const Texture *t)
+@@ -2543,6 +2754,23 @@ static uint32_t tex_face_stride(const Texture *t)
      return (total + 127u) & ~127u;
  }
  
@@ -9514,7 +9705,7 @@ index fa82d87..cdd7980 100644
  /* One texel at normalised (swizzled/DXT) or texel (linear) coordinates, as
   * floats. An unusable stage reads white, so a missing texture multiplies
   * through instead of blacking the pixel out. */
-@@ -2577,6 +2807,34 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
+@@ -2577,6 +2805,34 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
      float gs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
  
      tex_filter_config(&bilinear, &aniso);
@@ -9549,7 +9740,7 @@ index fa82d87..cdd7980 100644
      if (tex_size_from_format(t->color)) {
          u *= (float)t->width;
          v *= (float)t->height;
-@@ -2836,6 +3094,7 @@ typedef struct {
+@@ -2836,6 +3092,7 @@ typedef struct {
      float zmax;                      /* largest depth the zeta format holds */
      float *zb;
      int minx, maxx, miny, maxy, use_rc, textured;
@@ -9557,7 +9748,7 @@ index fa82d87..cdd7980 100644
      float zoff;                      /* polygon offset; stays in [0, zmax] */
  } XfTri;
  
-@@ -2875,6 +3134,72 @@ static void xf_uv_step(const XfTri *T, float l0, float l1, float l2, int axis,
+@@ -2875,6 +3132,72 @@ static void xf_uv_step(const XfTri *T, float l0, float l1, float l2, int axis,
  }
  
  /* Rows y0, y0+step, ... < maxy of triangle T. */
@@ -9630,7 +9821,7 @@ index fa82d87..cdd7980 100644
  static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  {
      const float *a = T->a, *b = T->b, *c = T->c;
-@@ -2895,7 +3220,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -2895,7 +3218,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                  continue;
              /* w1 is opposite a, w2 opposite b, w0 opposite c. */
              l0 = w1 * T->inv_area; l1 = w2 * T->inv_area; l2 = w0 * T->inv_area;
@@ -9639,7 +9830,7 @@ index fa82d87..cdd7980 100644
              /* Interpolated in float, a quad drawn exactly at the far plane
               * (z = 0xFFFFFF, as 2D movie backdrops are) rounds to 0x1000000
               * in scattered pixels and then fails LEQUAL against the cleared
-@@ -2929,7 +3254,15 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -2929,7 +3252,15 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                      pw = m0 + m1 + m2;
                      for (k = 0; k < 4; k++)
                          col[k] = (m0 * va->d0[k] + m1 * vb->d0[k] + m2 * vc->d0[k]) / pw;
@@ -9656,7 +9847,7 @@ index fa82d87..cdd7980 100644
                          float d1[4], fog[4], t[4][4], out[4], tc[4];
                          int st, j, keep = 1;
                          for (k = 0; k < 4; k++)
-@@ -2945,6 +3278,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -2945,6 +3276,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                              for (j = 0; j < 4; j++)
                                  tc[j] = (l0 * T->stc[0][st][j] + l1 * T->stc[1][st][j]
                                         + l2 * T->stc[2][st][j]) / pw;
@@ -9664,7 +9855,7 @@ index fa82d87..cdd7980 100644
                              if (aniso) {
                                  /* The same coordinate one pixel right and one
                                   * down: the difference is the gradient. */
-@@ -3024,6 +3358,31 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -3024,6 +3356,31 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  #define NV_RASTER_MAX_THREADS 16
  #define NV_RASTER_MT_MIN_PIXELS 8192
  
@@ -9696,7 +9887,7 @@ index fa82d87..cdd7980 100644
  /* Worker k owns the rows y with y % n == k, for every triangle of the run,
   * in submission order. Each pixel therefore sees its triangles in the order
   * the title drew them, whichever thread draws it. */
-@@ -3044,24 +3403,24 @@ static int s_raster_last_workers = 1;
+@@ -3044,24 +3401,24 @@ static int s_raster_last_workers = 1;
  int nv2a_raster_last_workers(void) { return s_raster_last_workers; }
  
  #if defined(_WIN32)
@@ -9733,7 +9924,7 @@ index fa82d87..cdd7980 100644
      }
      return 0;
  }
-@@ -3079,6 +3438,8 @@ static int raster_pool_size(void)
+@@ -3079,6 +3436,8 @@ static int raster_pool_size(void)
          if (n < 1) n = 1;
          if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
          s_pool.n = n;
@@ -9742,7 +9933,7 @@ index fa82d87..cdd7980 100644
          if (n > 1) {
              s_pool.done = CreateEventA(NULL, FALSE, FALSE, NULL);
              for (k = 0; k < n - 1; k++) {
-@@ -3094,9 +3455,14 @@ static int raster_pool_size(void)
+@@ -3094,9 +3453,14 @@ static int raster_pool_size(void)
  static void xf_rows_parallel(const XfTri *T, int ntris, long px,
                               XfCount *total)
  {
@@ -9758,7 +9949,7 @@ index fa82d87..cdd7980 100644
          s_raster_last_workers = 1;
          for (k = 0; k < ntris; k++)
              xf_rows(&T[k], T[k].miny, 1, total);
-@@ -3105,12 +3471,16 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
+@@ -3105,12 +3469,16 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
      s_pool.tris = T;
      s_pool.ntris = ntris;
      s_pool.pending = n - 1;
@@ -9778,7 +9969,7 @@ index fa82d87..cdd7980 100644
          total->depth_fail += mine.depth_fail;
          total->pixels += mine.pixels;
          total->zpass += mine.zpass;
-@@ -3284,8 +3654,22 @@ static void xf_queue_flush(void)
+@@ -3284,8 +3652,22 @@ static void xf_queue_flush(void)
  
  static void xf_queue_push(const XfTri *T)
  {
@@ -9801,7 +9992,7 @@ index fa82d87..cdd7980 100644
      if (!s_xfq && !(s_xfq = (XfQueued *)malloc(XF_QUEUE_MAX * sizeof *s_xfq))) {
          XfCount cnt = {0, 0, 0};
          xf_rows_parallel(T, 1, 0, &cnt);
-@@ -3397,6 +3781,29 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+@@ -3397,6 +3779,29 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
          return;
      }
      s_gpu.xf_drawn++;
@@ -9831,7 +10022,7 @@ index fa82d87..cdd7980 100644
      T.inv_area = 1.0f / area;
      /* The edge functions are linear, so a barycentric moves by a constant per
       * pixel step. l0 = w1/area, l1 = w2/area, l2 = w0/area as in xf_rows. */
-@@ -3451,9 +3858,110 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+@@ -3451,9 +3856,110 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
   * check, which is correct, just slower for huge off-screen triangles. */
  #define NV_CLIP_W 1e-3f
  
@@ -9945,7 +10136,7 @@ index fa82d87..cdd7980 100644
  
  /* a * s + b * t, each weight computed on its own: with a vertex at 1e26 and
   * t a hair under 1, a + (b - a) * t rounds t to 1 and cancels to 0, which put
-@@ -3470,9 +3978,16 @@ static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
+@@ -3470,9 +3976,16 @@ static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
  
  /* Signed distance of a vertex in (x*w, y*w, z*w, w) to clip plane `pl`:
   * 0 is w = NV_CLIP_W, 1 the near plane. */
@@ -9963,7 +10154,7 @@ index fa82d87..cdd7980 100644
  }
  
  /* Sutherland-Hodgman: clip polygon in[0..n) against plane pl into out. */
-@@ -3493,7 +4008,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
+@@ -3493,7 +4006,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
              if (pl == 0)
                  v->pos[3] = NV_CLIP_W;
              else
@@ -9972,7 +10163,7 @@ index fa82d87..cdd7980 100644
          }
      }
      return m;
-@@ -3546,10 +4061,257 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
+@@ -3546,10 +4059,257 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
          raster_xf_triangle(&p0[0], &p0[i], &p0[i + 1]);
  }
  
@@ -10230,7 +10421,7 @@ index fa82d87..cdd7980 100644
  /* Does this batch run the title's vertex program? RECOMP_NO_VSH turns the
   * interpreter off (the batch then falls to the screen-space heuristics). */
  static int batch_uses_program(void)
-@@ -3603,21 +4365,59 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+@@ -3603,21 +4363,59 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
  static void xf_set_viewport(void)
  {
      const float *of = nv2a_vsh_constant(59);
@@ -10293,7 +10484,7 @@ index fa82d87..cdd7980 100644
      xf_set_viewport();
      {
          const VertexAttr *tc = texcoord_attr();
-@@ -3715,6 +4515,93 @@ static void raster_batch_program(void)
+@@ -3715,6 +4513,93 @@ static void raster_batch_program(void)
      }
      if (s_gpu.texs[0].valid)
          note_texture_use();
@@ -10387,7 +10578,7 @@ index fa82d87..cdd7980 100644
  
      switch (s_gpu.prim) {
      case NV_PRIM_TRIANGLES:
-@@ -3746,6 +4633,26 @@ static void raster_batch_program(void)
+@@ -3746,6 +4631,26 @@ static void raster_batch_program(void)
              raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
          }
          break;
@@ -10414,7 +10605,7 @@ index fa82d87..cdd7980 100644
      default:
          break;
      }
-@@ -3755,21 +4662,1404 @@ static void raster_batch_program(void)
+@@ -3755,21 +4660,1404 @@ static void raster_batch_program(void)
          backend_flush(!s_xf_no_tex);
  }
  
@@ -11830,7 +12021,7 @@ index fa82d87..cdd7980 100644
      }
  
      /* Count why, once per batch: the texture stage cannot change inside one. */
-@@ -3787,6 +6077,7 @@ static void raster_batch(void)
+@@ -3787,6 +6075,7 @@ static void raster_batch(void)
          }
      }
  
@@ -11838,7 +12029,7 @@ index fa82d87..cdd7980 100644
      switch (s_gpu.prim) {
      case NV_PRIM_TRIANGLES:
          for (i = 0; i + 2 < s_gpu.idx_count; i += 3)
-@@ -3831,8 +6122,24 @@ static void raster_batch(void)
+@@ -3831,8 +6120,24 @@ static void raster_batch(void)
                             vertex_color(s_gpu.idx[i]));
          }
          break;
@@ -11864,7 +12055,7 @@ index fa82d87..cdd7980 100644
      }
      if (backend_draws())
          backend_flush(textured);
-@@ -3880,16 +6187,31 @@ static void frame_trace_flip(void)
+@@ -3880,16 +6185,31 @@ static void frame_trace_flip(void)
              s_ftrace = 0;
          return;
      }
@@ -11896,7 +12087,7 @@ index fa82d87..cdd7980 100644
          s_ftrace = 2;
          fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
      }
-@@ -4296,6 +6618,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+@@ -4296,6 +6616,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
      }
      return 0;
  }
@@ -11962,7 +12153,7 @@ index fa82d87..cdd7980 100644
  /* The texture stage registers, all four stages. Stage i's registers are
   * 0x1B00 + 0x40*i onwards; only stage 0 used to be decoded, which was
   * enough for menus drawn one texture at a time and not for a 3D frame that
-@@ -4352,6 +6733,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4352,6 +6731,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
          break;
      }
      tex_update_valid(t);
@@ -11971,7 +12162,7 @@ index fa82d87..cdd7980 100644
      if (stage == 0)
          record_tex_reg(method, param);
  }
-@@ -4563,6 +6946,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4563,6 +6944,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -11987,7 +12178,7 @@ index fa82d87..cdd7980 100644
      if (s_ftrace == 2) {
          /* RECOMP_FRAME_TRACE_METHODS: every method of the traced frame,
           * less the bulk (vertex data, program and constant uploads). */
-@@ -4619,6 +7011,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4619,6 +7009,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          *r = param;
          return;
      }
@@ -12005,7 +12196,7 @@ index fa82d87..cdd7980 100644
      if (subch != 0) {                      /* 3D class lives on subchannel 0 */
          note_unhandled(method, param);
          return;
-@@ -4635,6 +7038,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4635,6 +7036,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case NV097_SET_SURFACE_FORMAT:
          s_gpu.format = param;
          surface_apply_clip();
@@ -12033,7 +12224,7 @@ index fa82d87..cdd7980 100644
          break;
      case 0x1D98:                       /* SET_CLEAR_RECT_HORIZONTAL */
          s_gpu.clear_rect_h = param;
-@@ -4703,9 +7127,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4703,9 +7125,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
          uint32_t at = dma_resolve(param & 0x00FFFFFFu);
          uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
@@ -12065,7 +12256,7 @@ index fa82d87..cdd7980 100644
          break;
      }
      case NV097_SET_BLEND_COLOR:
-@@ -4722,7 +7168,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4722,7 +7166,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                      param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                      s_gpu.clear_color, 10);
@@ -12109,7 +12300,7 @@ index fa82d87..cdd7980 100644
          if (param & 0x01)                         /* Z */
              zbuf_clear();
          break;
-@@ -4737,6 +7219,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4737,6 +7217,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              /* Three ways a batch can have arrived, and only one is in use at
               * a time: vertices completed by SET_VERTEX4F, a payload written
               * with INLINE_ARRAY, or indices into the title's own arrays. */
@@ -12117,7 +12308,7 @@ index fa82d87..cdd7980 100644
              if (s_gpu.imm_count)
                  draw_immediate();
              else if (s_gpu.inline_count)
-@@ -4778,6 +7261,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4778,6 +7259,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
      case NV097_ARRAY_ELEMENT16:
          /* Two 16-bit indices per parameter word. */
@@ -12129,7 +12320,7 @@ index fa82d87..cdd7980 100644
          if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
-@@ -4829,6 +7317,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4829,6 +7315,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                           ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                           : s_gpu.flip_write + 1;
          s_gpu.flips++;
@@ -12137,7 +12328,7 @@ index fa82d87..cdd7980 100644
          frame_trace_flip();
          return;
  
-@@ -4842,13 +7331,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4842,13 +7329,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint32_t stall_vbl;
          (void)flip_clock(stall_ns, &clock_ok);
          stall_vbl = s_walk_vbl;
@@ -12171,7 +12362,7 @@ index fa82d87..cdd7980 100644
          /* And this is a completed swap, which is what a title's own swap
           * counter counts -- see xbox_Nv2aFrameCounterFlip. */
          xbox_Nv2aFrameCounterFlip();
-@@ -4875,6 +7381,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4875,6 +7379,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              uint32_t pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch
                                                  : s_gpu.pitch;
              if (done) {
@@ -12180,7 +12371,7 @@ index fa82d87..cdd7980 100644
                  xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                  xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
                  xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-@@ -4904,6 +7412,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4904,6 +7410,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.drawn_stale = 1;
          if (s_backend && s_backend->flip)
              s_backend->flip();
@@ -12190,7 +12381,7 @@ index fa82d87..cdd7980 100644
  
          if (exec_verbose()) {
              static unsigned n;
-@@ -5001,6 +7512,54 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -5001,6 +7510,54 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * them -- so they are constants that happen to arrive by method.
           * Dropped, every vertex program put its whole batch at the origin:
           * no 3D anywhere, and a black car on the garage screen. */
@@ -12245,7 +12436,7 @@ index fa82d87..cdd7980 100644
          if (method >= 0x0A20 && method < 0x0A30) {
              nv2a_vsh_constant_component(59, (method - 0x0A20) / 4, param);
              break;
-@@ -5236,6 +7795,7 @@ void nv2a_pb_exec_report(void)
+@@ -5236,6 +7793,7 @@ void nv2a_pb_exec_report(void)
          last_flips = s_gpu.flips;
          last_ms = now;
      }

@@ -17,6 +17,10 @@ page has the zips.
   both take the same lock; a branch after two paths join tests the right
   value; a shift by zero leaves the flags alone; and an instruction that
   changes memory reads it once.
+- **A rare sound freeze guarded against.** When the game's sound driver
+  drops voices out of the sound chip's lists, they're put back (upstream
+  xboxrecomp PR #402); another recompiled game froze after minutes of play
+  without it. 16-bit surfaces are also cleared to the right colour (PR #410).
 
 ## 1.1.0 (2026-12-02)
 
