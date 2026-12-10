@@ -7,12 +7,12 @@ USB pad and rumble, frame pacing and a fair number of kernel fixes. It also
 carries two lifter changes: 8- and 16-bit one-operand `div`/`idiv` (upstream
 covers `mul` and `imul` since v0.17.0), and a small disassembler fix, so a lift
 from `build.bat` matches ours.
-`build.bat` checks out the toolkit at v0.18.0 and applies it for you.
+`build.bat` checks out the toolkit at v0.19.0 and applies it for you.
 
 If you work on the toolkit side, the patch comes from a local branch:
 
 ```
-git -C ../xboxrecomp diff v0.18.0 local-v016 -- src CMakeLists.txt NOTICE tools/recomp/lifter.py tools/disasm/disasm.py > xboxrecomp-local.patch
+git -C ../xboxrecomp diff v0.19.0 local-v019 -- src CMakeLists.txt NOTICE tools/recomp/lifter.py tools/disasm/disasm.py > xboxrecomp-local.patch
 ```
 
 ## Old one-off scripts

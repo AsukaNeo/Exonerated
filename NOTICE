@@ -14,6 +14,11 @@ Builds on xboxrecomp by sp00nz and contributors (MIT):
   xboxrecomp itself includes LGPL-2.1-or-later components from xemu; see its
   LICENSE, LICENSES/ and NOTICE files.
 
+The APU fix in patches/xboxrecomp-local.patch that re-evaluates the interrupt
+line when IEN is written (src/apu/apu_core.c) comes from AntBox (MIT,
+commit a461793):
+  https://github.com/AntAir267/antbox
+
 The fixed-function transform and pixel-stage logic in
 patches/xboxrecomp-local.patch follow the design of xemu
 (hw/xbox/nv2a/pgraph/glsl/vsh-ff.c and psh.c, LGPL-2.1-or-later,

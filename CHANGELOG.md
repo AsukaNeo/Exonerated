@@ -8,6 +8,10 @@ page has the zips.
 - **A pixel fire** burns along the bottom of the title card and its settings
   screen. It's light on the CPU, and "Title fire" on the System tab turns it
   off. Ported from Sprite Fusion's fire effect by Hugo Duprez (MIT).
+- **Toolkit v0.19.0.** The game's code is lifted again with xboxrecomp
+  v0.19.0. Among the changes: a quad drawn at the far plane no longer
+  streaks, colours are blended with perspective across a triangle, and
+  depth offsets the game asks for are applied.
 
 ## 1.1.0 (2026-12-02)
 
