@@ -4,15 +4,17 @@
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit to get Deathrow
 running well: the D3D11 renderer, the window and settings overlay, audio,
 USB pad and rumble, frame pacing and a fair number of kernel fixes. It also
-carries two lifter changes: 8- and 16-bit one-operand `div`/`idiv` (upstream
-covers `mul` and `imul` since v0.17.0), and a small disassembler fix, so a lift
+carries lifter changes: 8- and 16-bit one-operand `div`/`idiv` (upstream
+covers `mul` and `imul` since v0.17.0), four fixes from apexJCL's blinx2-v0.17.5
+fork (atomic `xchg`, zero-flag joins, shifts by `cl` at a count of zero,
+memory read-modify-write read once) and a small disassembler fix, so a lift
 from `build.bat` matches ours.
 `build.bat` checks out the toolkit at v0.19.0 and applies it for you.
 
 If you work on the toolkit side, the patch comes from a local branch:
 
 ```
-git -C ../xboxrecomp diff v0.19.0 local-v019 -- src CMakeLists.txt NOTICE tools/recomp/lifter.py tools/disasm/disasm.py > xboxrecomp-local.patch
+git -C ../xboxrecomp diff v0.19.0 local-v019 -- src CMakeLists.txt NOTICE tools/recomp/lifter.py tools/recomp/translator.py tools/disasm/disasm.py templates/runtime/recomp_types.h > xboxrecomp-local.patch
 ```
 
 ## Old one-off scripts

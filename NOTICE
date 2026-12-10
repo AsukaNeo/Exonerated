@@ -19,6 +19,14 @@ line when IEN is written (src/apu/apu_core.c) comes from AntBox (MIT,
 commit a461793):
   https://github.com/AntAir267/antbox
 
+Four lifter fixes in patches/xboxrecomp-local.patch (tools/recomp/lifter.py,
+tools/recomp/translator.py, templates/runtime/recomp_types.h) come from
+apexJCL's xboxrecomp fork, blinx2-v0.17.5 (MIT, the toolkit's own licence;
+written by apexJCL; commits 035f8a6e, d8ca0b2f, 39206daf, ed8fc45f): memory
+read-modify-write reads its operand once, xchg with memory is atomic, shifts
+by cl keep the flags at a count of zero, and a zero-flag join reads the result:
+  https://github.com/apexJCL/xboxrecomp
+
 The fixed-function transform and pixel-stage logic in
 patches/xboxrecomp-local.patch follow the design of xemu
 (hw/xbox/nv2a/pgraph/glsl/vsh-ff.c and psh.c, LGPL-2.1-or-later,

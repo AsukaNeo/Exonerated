@@ -12,6 +12,11 @@ page has the zips.
   v0.19.0. Among the changes: a quad drawn at the far plane no longer
   streaks, colours are blended with perspective across a triangle, and
   depth offsets the game asks for are applied.
+- **Four fixes to how the game's code is translated**, from apexJCL's
+  xboxrecomp fork (MIT): `xchg` with memory is atomic, so two threads can't
+  both take the same lock; a branch after two paths join tests the right
+  value; a shift by zero leaves the flags alone; and an instruction that
+  changes memory reads it once.
 
 ## 1.1.0 (2026-12-02)
 
