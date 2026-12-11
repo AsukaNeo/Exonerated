@@ -78,7 +78,7 @@ pause_on_focus_loss=0 ; 1 stops the game and its sound in the background
 window_scale=2     ; starting window size, as a multiple of 640x480
 present=d3d11      ; gdi is a plain fallback if Direct3D gives you trouble
 fps_counter=0      ; 1 shows an FPS counter
-render_scale=1     ; 1 to 4: draw at that many times the Xbox's resolution
+render_scale=1     ; 1 to 8: draw at that many times the Xbox's resolution
                    ; (GPU renderer only; the download starts at 2)
 widescreen=0       ; 1 uses the game's own 16:9 mode (the download starts at 1)
 anisotropy=0       ; 2, 4, 8 or 16 keeps the floor and walls sharp at an angle
