@@ -13846,10 +13846,10 @@ index 0000000..137adc2
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..4d95874
+index 0000000..d1b5a8d
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2082 @@
+@@ -0,0 +1,2188 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -13925,6 +13925,7 @@ index 0000000..4d95874
 +    VkImageAspectFlags aspect = 0;
 +    uint32_t width = 1, height = 1, depth = 1, mips = 1, layers = 1;
 +    bool cube = false, volume = false, compressed = false;
++    bool x8 = false;                     /* DXGI X8 format: sampled with alpha 1 */
 +    uint32_t block_bytes = 4;            /* bytes per texel, or per 4x4 block */
 +    void *share_texture = nullptr;       /* nv2a_vk_share.cpp */
 +    uint64_t written_epoch = 0;          /* drawn to since barrier epoch N (see begin_pass) */
@@ -14314,6 +14315,12 @@ index 0000000..4d95874
 +{
 +    switch (format) {
 +    case DXGI_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
++    /* X8: stored as A8, sampled with alpha 1 (see make_view_for). */
++    case DXGI_FORMAT_B8G8R8X8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
++    /* DXGI's B5G6R5 has red in the top bits, as Vulkan's R5G6B5 does. */
++    case DXGI_FORMAT_B5G6R5_UNORM: return VK_FORMAT_R5G6B5_UNORM_PACK16;
++    /* Float depth: an R32 typeless texture with a D32 view and an R32 float SRV. */
++    case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: return VK_FORMAT_D32_SFLOAT;
 +    case DXGI_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
 +    case DXGI_FORMAT_BC1_UNORM: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
 +    case DXGI_FORMAT_BC2_UNORM: return VK_FORMAT_BC2_UNORM_BLOCK;
@@ -14326,7 +14333,11 @@ index 0000000..4d95874
 +    default: return VK_FORMAT_UNDEFINED;
 +    }
 +}
-+static bool is_depth(VkFormat f) { return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT; }
++static bool is_depth(VkFormat f)
++{
++    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT
++        || f == VK_FORMAT_D32_SFLOAT;
++}
 +static bool has_stencil(VkFormat f) { return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT; }
 +static VkImageAspectFlags full_aspect(VkFormat f)
 +{
@@ -14339,7 +14350,7 @@ index 0000000..4d95874
 +    switch (f) {
 +    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return 8;
 +    case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: return 16;
-+    case VK_FORMAT_D16_UNORM: return 2;
++    case VK_FORMAT_D16_UNORM: case VK_FORMAT_R5G6B5_UNORM_PACK16: return 2;
 +    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
 +    default: return 4;
 +    }
@@ -14470,7 +14481,8 @@ index 0000000..4d95874
 +    return layout;
 +}
 +
-+static VkdImpl *make_view_for(VkdImpl *image, VkImageViewType type, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers);
++static VkdImpl *make_view_for(VkdImpl *image, VkImageViewType type, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers,
++                              bool sampled = false);
 +
 +static bool start_device()
 +{
@@ -14633,13 +14645,15 @@ index 0000000..4d95874
 +/* ---- views ------------------------------------------------------------------------ */
 +struct ImageHolder;   /* views hold their image through the D3D11 resource object */
 +
-+static VkdImpl *make_view_for(VkdImpl *image, VkImageViewType type, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers)
++static VkdImpl *make_view_for(VkdImpl *image, VkImageViewType type, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers,
++                              bool sampled)
 +{
 +    if (!image) return nullptr;
 +    auto *view = new VkdImpl();
 +    view->kind = K_VIEW;
 +    VkImageViewCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 +    info.image = image->image; info.viewType = type; info.format = image->format;
++    if (sampled && image->x8) info.components.a = VK_COMPONENT_SWIZZLE_ONE;   /* attachments need identity */
 +    info.subresourceRange = {aspect, 0, mips, 0, layers};
 +    if (vkCreateImageView(G.device, &info, nullptr, &view->view) != VK_SUCCESS) { delete view; return nullptr; }
 +    view->view_aspect = aspect;
@@ -15049,7 +15063,7 @@ index 0000000..4d95874
 +    auto *s = new VkdImpl();
 +    s->kind = K_STAGING; s->width = width; s->height = height; s->source_format = format;
 +    s->compose = has_stencil(format);
-+    s->bpp = format == VK_FORMAT_D16_UNORM ? 2 : 4;
++    s->bpp = texel_bytes(format);
 +    s->size = (VkDeviceSize)width * height * s->bpp + (s->compose ? (VkDeviceSize)width * height : 0);
 +    if (!make_buffer(s->size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true,
 +                     s->buffer, s->memory, s->mapped)) { delete s; return nullptr; }
@@ -15124,6 +15138,7 @@ index 0000000..4d95874
 +    }
 +    image = make_image(format, desc->Width, desc->Height, 1, mips, cube ? 6 : std::max(desc->ArraySize, 1u), cube, false);
 +    if (!image) { texture->Release(); return E_OUTOFMEMORY; }
++    image->x8 = desc->Format == DXGI_FORMAT_B8G8R8X8_UNORM;
 +    texture->impl = image;
 +    if (data) {
 +        uint32_t layers = cube ? 6 : std::max(desc->ArraySize, 1u);
@@ -15178,7 +15193,7 @@ index 0000000..4d95874
 +    VkImageViewType type = image->volume ? VK_IMAGE_VIEW_TYPE_3D : image->cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
 +    VkImageAspectFlags aspect = is_depth(image->format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 +    uint32_t mips = desc && desc->Texture2D.MipLevels ? desc->Texture2D.MipLevels : image->mips;
-+    VkdImpl *view = make_view_for(image, type, aspect, mips, image->cube ? 6 : 1);
++    VkdImpl *view = make_view_for(image, type, aspect, mips, image->cube ? 6 : 1, true);
 +    if (!view) return E_FAIL;
 +    auto *srv = new ID3D11ShaderResourceView();
 +    srv->impl = view; srv->resource = resource; resource->AddRef();
@@ -15359,6 +15374,26 @@ index 0000000..4d95874
 +    query->impl->kind = K_QUERY; query->impl->query = desc->Query;
 +    return hand_out(query, out);
 +}
++/* From the device's optimal-tiling features, as D3D11 reports them. */
++HRESULT ID3D11Device::CheckFormatSupport(DXGI_FORMAT format, UINT *support)
++{
++    *support = 0;
++    VkFormat f = vk_format(format);
++    if (f == VK_FORMAT_UNDEFINED) return E_FAIL;
++    VkFormatProperties p;
++    vkGetPhysicalDeviceFormatProperties(G.physical, f, &p);
++    VkFormatFeatureFlags t = p.optimalTilingFeatures;
++    if (t & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) *support |= D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURECUBE;
++    if (t & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) *support |= D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
++    if (t & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) *support |= D3D11_FORMAT_SUPPORT_RENDER_TARGET;
++    if (t & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) *support |= D3D11_FORMAT_SUPPORT_BLENDABLE;
++    if (t & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) *support |= D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
++    if ((t & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (t & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
++        (t & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
++        *support |= D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
++    return *support ? S_OK : E_FAIL;
++}
++
 +HRESULT ID3D11Device::CheckFeatureSupport(D3D11_FEATURE feature, void *data, UINT size)
 +{
 +    if (feature != D3D11_FEATURE_D3D11_OPTIONS || size < sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)) return E_INVALIDARG;
@@ -15635,6 +15670,69 @@ index 0000000..4d95874
 +    after_outside();
 +}
 +
++/* Each level from the one above with a linear blit, every layer at once.
++ * Images stay in GENERAL; a barrier orders each level's write before the
++ * next level reads it. */
++void ID3D11DeviceContext::GenerateMips(ID3D11ShaderResourceView *view)
++{
++    VkdImpl *image = view_image(view);
++    if (!image || image->kind != K_IMAGE || image->mips < 2 || image->compressed || is_depth(image->format)) return;
++    outside_pass();
++    for (uint32_t level = 1; level < image->mips; level++) {
++        VkImageBlit blit = {};
++        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, image->layers};
++        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, image->layers};
++        blit.srcOffsets[1] = {(int32_t)std::max(image->width >> (level - 1), 1u),
++                              (int32_t)std::max(image->height >> (level - 1), 1u), 1};
++        blit.dstOffsets[1] = {(int32_t)std::max(image->width >> level, 1u),
++                              (int32_t)std::max(image->height >> level, 1u), 1};
++        vkCmdBlitImage(G.cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, image->image, VK_IMAGE_LAYOUT_GENERAL,
++                       1, &blit, VK_FILTER_LINEAR);
++        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        b.image = image->image;
++        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, image->layers};
++        vkCmdPipelineBarrier(G.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++                             0, nullptr, 0, nullptr, 1, &b);
++    }
++    after_outside();
++}
++
++/* Rectangles of a render target: a pass of its own on that view, cleared
++ * with vkCmdClearAttachments (vkCmdClearColorImage takes no rectangles). */
++void ID3D11DeviceContext1::ClearView(ID3D11View *view, const FLOAT rgba[4], const D3D11_RECT *rects, UINT count)
++{
++    VkdImpl *image = view ? view_image(view) : nullptr;
++    if (!image || image->kind != K_IMAGE || is_depth(image->format) || !view->impl || !view->impl->view) return;
++    if (!rects || !count) {
++        ClearRenderTargetView(static_cast<ID3D11RenderTargetView *>(view), rgba);
++        return;
++    }
++    std::vector<VkClearRect> list;
++    for (UINT i = 0; i < count; i++) {
++        LONG l = std::max<LONG>(rects[i].left, 0), t = std::max<LONG>(rects[i].top, 0);
++        LONG r = std::min<LONG>(rects[i].right, (LONG)image->width), b = std::min<LONG>(rects[i].bottom, (LONG)image->height);
++        if (r > l && b > t) list.push_back({{{l, t}, {(uint32_t)(r - l), (uint32_t)(b - t)}}, 0, 1});
++    }
++    if (list.empty()) return;
++    outside_pass();
++    VkRenderingAttachmentInfo color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
++    color.imageView = view->impl->view; color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++    VkRenderingInfo info = {VK_STRUCTURE_TYPE_RENDERING_INFO};
++    info.renderArea = {{0, 0}, {image->width, image->height}};
++    info.layerCount = 1; info.colorAttachmentCount = 1; info.pColorAttachments = &color;
++    vkCmdBeginRendering(G.cmd, &info);
++    VkClearAttachment clear = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
++    std::memcpy(clear.clearValue.color.float32, rgba, 16);
++    vkCmdClearAttachments(G.cmd, 1, &clear, (uint32_t)list.size(), list.data());
++    vkCmdEndRendering(G.cmd);
++    image->written_epoch = s_epoch;
++    after_outside();
++}
++
 +void ID3D11DeviceContext::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *views, ID3D11DepthStencilView *depth)
 +{
 +    set_ref(S.rtv, count && views ? views[0] : nullptr);
@@ -15800,6 +15898,14 @@ index 0000000..4d95874
 +    return blob;
 +}
 +
++HRESULT D3DCreateBlob(SIZE_T size, ID3DBlob **out)
++{
++    auto *blob = new ID3D10Blob();
++    blob->bytes.resize(size);
++    *out = blob;
++    return S_OK;
++}
++
 +/* The vertex shader's inputs as (HLSL semantic, location), read from the
 + * UserSemantic decorations glslang adds with setEnvTargetHlslFunctionality1;
 + * returns the SPIR-V without those decorations and their extensions, so the
@@ -15934,10 +16040,10 @@ index 0000000..4d95874
 +} /* namespace vkimpl */
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.h b/src/kernel/vk/nv2a_vk_d3d11.h
 new file mode 100644
-index 0000000..8168b0f
+index 0000000..173b023
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.h
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,352 @@
 +/*
 + * nv2a_vk_d3d11.h - the part of Direct3D 11 that nv2a_gpu_d3d11.cpp uses,
 + * carried out on Vulkan (RECOMP_PB_BACKEND=vulkan).
@@ -15981,6 +16087,8 @@ index 0000000..8168b0f
 +    DXGI_FORMAT_UNKNOWN = 0,
 +    DXGI_FORMAT_R32G32B32A32_FLOAT = 2,
 +    DXGI_FORMAT_R8G8B8A8_UNORM = 28,
++    DXGI_FORMAT_R32_TYPELESS = 39,
++    DXGI_FORMAT_D32_FLOAT = 40,
 +    DXGI_FORMAT_R32_FLOAT = 41,
 +    DXGI_FORMAT_R32_UINT = 42,
 +    DXGI_FORMAT_R24G8_TYPELESS = 44,
@@ -15992,7 +16100,9 @@ index 0000000..8168b0f
 +    DXGI_FORMAT_BC1_UNORM = 71,
 +    DXGI_FORMAT_BC2_UNORM = 74,
 +    DXGI_FORMAT_BC3_UNORM = 77,
++    DXGI_FORMAT_B5G6R5_UNORM = 85,
 +    DXGI_FORMAT_B8G8R8A8_UNORM = 87,
++    DXGI_FORMAT_B8G8R8X8_UNORM = 88,
 +};
 +struct DXGI_SAMPLE_DESC { UINT Count, Quality; };
 +
@@ -16004,7 +16114,7 @@ index 0000000..8168b0f
 +};
 +enum D3D11_CPU_ACCESS_FLAG { D3D11_CPU_ACCESS_WRITE = 0x10000, D3D11_CPU_ACCESS_READ = 0x20000 };
 +enum D3D11_RESOURCE_MISC_FLAG {
-+    D3D11_RESOURCE_MISC_TEXTURECUBE = 0x4, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED = 0x40,
++    D3D11_RESOURCE_MISC_GENERATE_MIPS = 0x1, D3D11_RESOURCE_MISC_TEXTURECUBE = 0x4, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED = 0x40,
 +    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX = 0x100,
 +};
 +enum D3D11_MAP { D3D11_MAP_READ = 1, D3D11_MAP_WRITE = 2, D3D11_MAP_READ_WRITE = 3,
@@ -16047,13 +16157,25 @@ index 0000000..8168b0f
 +    D3D11_QUERY_TIMESTAMP_DISJOINT = 3, D3D11_QUERY_PIPELINE_STATISTICS = 4 };
 +enum D3D11_ASYNC_GETDATA_FLAG { D3D11_ASYNC_GETDATA_DONOTFLUSH = 1 };
 +enum D3D11_FEATURE { D3D11_FEATURE_D3D11_OPTIONS = 2 };
++enum D3D11_FORMAT_SUPPORT { D3D11_FORMAT_SUPPORT_TEXTURE2D = 0x20, D3D11_FORMAT_SUPPORT_TEXTURECUBE = 0x80,
++    D3D11_FORMAT_SUPPORT_SHADER_SAMPLE = 0x200, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN = 0x2000,
++    D3D11_FORMAT_SUPPORT_RENDER_TARGET = 0x4000, D3D11_FORMAT_SUPPORT_BLENDABLE = 0x8000,
++    D3D11_FORMAT_SUPPORT_DEPTH_STENCIL = 0x10000 };
 +enum D3D_FEATURE_LEVEL { D3D_FEATURE_LEVEL_11_0 = 0xb000 };
 +enum D3D_DRIVER_TYPE { D3D_DRIVER_TYPE_HARDWARE = 1 };
 +#define D3D11_SDK_VERSION 7
 +#define D3D11_FLOAT32_MAX 3.402823466e+38f
++#define D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION 16384
 +#define D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION 2048
 +#define D3D11_MIP_LOD_BIAS_MAX 15.99f
-+#define D3DCOMPILE_OPTIMIZATION_LEVEL3 (1 << 15)
++/* D3DCompile here ignores its flags. The extra high bits (a tag and a
++ * version, 0x41) are there for a title's disk shader cache (shadercache\,
++ * from Aggro Royale), which names a file by a hash of the flags among the
++ * rest: they keep this back end's SPIR-V blobs apart from the D3D11 build's
++ * DXBC for the same HLSL. Bump the version when the SPIR-V produced changes,
++ * so old cache files are no longer read. */
++#define VKD_SHADER_CACHE_TAG 0x41000000u
++#define D3DCOMPILE_OPTIMIZATION_LEVEL3 ((1 << 15) | VKD_SHADER_CACHE_TAG)
 +#define D3DCOMPILE_IEEE_STRICTNESS (1 << 13)
 +
 +/* ---- descriptions -------------------------------------------------------- */
@@ -16204,6 +16326,7 @@ index 0000000..8168b0f
 +                               ID3D11Resource *source, UINT source_subresource, const D3D11_BOX *box);
 +    void ClearRenderTargetView(ID3D11RenderTargetView *view, const FLOAT rgba[4]);
 +    void ClearDepthStencilView(ID3D11DepthStencilView *view, UINT flags, FLOAT depth, UINT8 stencil);
++    void GenerateMips(ID3D11ShaderResourceView *view);
 +    void OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *views, ID3D11DepthStencilView *depth);
 +    void OMSetBlendState(ID3D11BlendState *state, const FLOAT factor[4], UINT mask);
 +    void OMSetDepthStencilState(ID3D11DepthStencilState *state, UINT reference);
@@ -16233,6 +16356,8 @@ index 0000000..8168b0f
 +    void VSSetConstantBuffers1(UINT slot, UINT count, ID3D11Buffer *const *buffers, const UINT *first, const UINT *num);
 +    void GSSetConstantBuffers1(UINT slot, UINT count, ID3D11Buffer *const *buffers, const UINT *first, const UINT *num);
 +    void PSSetConstantBuffers1(UINT slot, UINT count, ID3D11Buffer *const *buffers, const UINT *first, const UINT *num);
++    /* A render target view only (what the back ends clear this way). */
++    void ClearView(ID3D11View *view, const FLOAT rgba[4], const D3D11_RECT *rects, UINT count);
 +};
 +
 +struct ID3D11Device : VkdObject {
@@ -16255,11 +16380,13 @@ index 0000000..8168b0f
 +    HRESULT CreateQuery(const D3D11_QUERY_DESC *desc, ID3D11Query **out);
 +    HRESULT GetDeviceRemovedReason() { return S_OK; }
 +    HRESULT CheckFeatureSupport(D3D11_FEATURE feature, void *data, UINT size);
++    HRESULT CheckFormatSupport(DXGI_FORMAT format, UINT *support);
 +};
 +
 +HRESULT D3D11CreateDevice(void *adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
 +                          const D3D_FEATURE_LEVEL *levels, UINT level_count, UINT sdk,
 +                          ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context);
++HRESULT D3DCreateBlob(SIZE_T size, ID3DBlob **out);   /* for a title's disk shader cache */
 +HRESULT D3DCompile(const void *source, SIZE_T size, LPCSTR name, const D3D_SHADER_MACRO *defines, ID3DInclude *include,
 +                   LPCSTR entry, LPCSTR target, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors);
 +
