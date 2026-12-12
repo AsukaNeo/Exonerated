@@ -67,7 +67,8 @@ shows what was actually used.
 [display]
 renderer=gpu       ; gpu (Direct3D 11, the default), vulkan or software
 vsync=1            ; 0 turns vsync off
-filter=sharp       ; sharp, bilinear or nearest, for scaling up to the window
+filter=sharp       ; sharp, bilinear, nearest or fsr (AMD FSR 1), for scaling
+                   ; up to the window
 scale=fit          ; fit (4:3 with bars), integer or stretch
 mode=windowed      ; windowed, borderless or fullscreen (older ini files'
                    ; fullscreen=1 means borderless)
@@ -83,7 +84,9 @@ render_scale=1     ; 1 to 8: draw at that many times the Xbox's resolution
 widescreen=0       ; 1 uses the game's own 16:9 mode (the download starts at 1)
 anisotropy=0       ; 2, 4, 8 or 16 keeps the floor and walls sharp at an angle
 sharpen=0          ; 1 to 100, AMD FidelityFX CAS sharpening; 0 is off
-fxaa=0             ; 1 smooths jagged edges
+aa=off             ; fxaa or smaa smooths jagged edges (SMAA keeps them sharper;
+                   ; older ini files' fxaa=1 still means FXAA)
+fsr_sharpness=80   ; 0 to 100: how much FSR 1 sharpens (filter=fsr only)
 shader=off         ; off, or a preset from the shaders folder, e.g. crt-lottes
 frame_gen=off      ; blend or motion: fills a high refresh rate display with
                    ; in-between frames (see below)
@@ -111,8 +114,15 @@ renderer is `RECOMP_PB_BACKEND=d3d11`, `vulkan` or `cpu`, `mode` is `RECOMP_DISP
 
 A few notes:
 
-- Render scale, anisotropy, sharpening, FXAA, shaders and frame generation only
-  apply to the GPU renderer.
+- Render scale, anisotropy, sharpening, anti-aliasing, the FSR filter, shaders
+  and frame generation only apply to the GPU renderer.
+- FSR 1 upscales the picture when the window is bigger than the render
+  resolution (render scale 1 or 2 on a large screen); otherwise it scales like
+  sharp. A RetroArch shader, when one is on, does the scaling instead.
+- The GPU renderer keeps its compiled shaders in a `shadercache` folder next
+  to the exe, so effects don't stutter the first time they appear after the
+  first session. Deleting the folder is safe; it fills again as you play.
+  `RECOMP_SHADER_CACHE=0` turns it off.
 - In widescreen the HUD uses the game's own 16:9 layout. The movies were made
   for 4:3, so they stretch, just like on a widescreen TV.
 - Frame generation doesn't speed the game up. It adds frames in between the

@@ -10,6 +10,14 @@ page has the zips.
   what it falls back to (`renderer=vulkan` in the ini). Both hold full speed in a
   match. `build.bat` downloads what it needs, so the Vulkan SDK isn't
   required.
+- **SMAA and FSR 1.** Anti-aliasing (Settings > Graphics) now offers SMAA
+  beside FXAA: it smooths jagged edges while keeping them sharper. The
+  window filter adds FSR 1, AMD's upscaler, which keeps edges clean when the
+  window is bigger than the render resolution.
+- **Fewer first-time stutters.** Compiled shaders are kept in a
+  `shadercache` folder next to the game, so an effect no longer hitches the
+  first time it appears in later sessions (Vulkan keeps its pipelines there
+  too).
 - **Smoother frame generation.** Motion frame generation picks the motion
   for each pixel among its neighbours and searches at quarter-pixel
   steps, so edges stay sharper and the HUD stays still.

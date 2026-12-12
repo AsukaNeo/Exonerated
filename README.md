@@ -49,7 +49,7 @@ Preview - [YouTube Gameplay Video](https://www.youtube.com/watch?v=RiJnfr17ujQ)
 | Resolution | 640x480 | Up to 2560x1920, changed while you play |
 | Picture | 4:3 | The game's own 16:9 mode, or 4:3 |
 | Frame rate | 30 in matches, 60 in menus | The same game speed, plus optional frame generation for high refresh rate monitors |
-| Image options | None | Anisotropic filtering, sharpening, FXAA and RetroArch shaders (CRT looks, AMD FSR) |
+| Image options | None | Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 upscaling and RetroArch shaders (CRT looks) |
 | Display | Your TV | Windowed, Borderless or Fullscreen, on any monitor |
 | Controls | Xbox pad | Xbox-style controllers, DualShock 4 and DualSense with rumble, or the keyboard |
 | Saves | The console's hard drive | A `saves` folder next to the exe, so the whole thing is portable |
@@ -177,11 +177,12 @@ explaining what it does, and the mouse works too.
   <img src="docs/images/settings-graphics.png" alt="The settings menu, Graphics tab" width="820">
 </p>
 
-- **Renderer**: Direct3D 11 on the GPU, or the console's way on the CPU.
+- **Renderer**: Direct3D 11 or Vulkan on the GPU, or the console's way on the CPU.
 - **Render resolution**: up to 4x the Xbox's (2560x1920), changed while you
   play.
 - **Anisotropic filtering** up to 16x, **Sharpening** (AMD FidelityFX CAS) and
-  **FXAA**, plus the filter used to scale the picture to your window.
+  **anti-aliasing** (SMAA or FXAA), plus the filter used to scale the picture
+  to your window, AMD FSR 1 among them.
 - **Shader**: RetroArch presets over the finished picture, with three CRT looks
   and AMD FSR included (through [librashader](https://github.com/SnowflakePowered/librashader)).
 

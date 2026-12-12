@@ -4,7 +4,9 @@
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit to get Deathrow
 running well: the D3D11 renderer, the window and settings overlay, audio,
 USB pad and rumble, frame pacing, an optional Vulkan renderer
-(`renderer=vulkan`) and a fair number of kernel fixes. It also
+(`renderer=vulkan`), SMAA and AMD FSR 1 (both vendored unmodified, MIT,
+under `src/video/smaa` and `src/video/fsr`) and a fair number of kernel
+fixes. It also
 carries lifter changes: 8- and 16-bit one-operand `div`/`idiv` (upstream
 covers `mul` and `imul` since v0.17.0), four fixes from apexJCL's blinx2-v0.17.5
 fork (atomic `xchg`, zero-flag joins, shifts by `cl` at a count of zero,
