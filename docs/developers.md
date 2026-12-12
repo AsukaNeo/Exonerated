@@ -17,7 +17,7 @@ The dev build finds the game in `../xboxrecomp/game_files/`, or wherever
 
 A few switches that come up a lot:
 
-- `RECOMP_PB_BACKEND=d3d11` or `cpu` picks the renderer for one run, whatever
+- `RECOMP_PB_BACKEND=d3d11`, `vulkan` or `cpu` picks the renderer for one run, whatever
   the ini says.
 - `RECOMP_LAUNCHER=1` shows the title card in a dev build (it normally only
   appears in release builds, so test runs start straight away).

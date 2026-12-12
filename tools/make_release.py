@@ -78,6 +78,8 @@ def allow_list(exe):
         "licenses/xboxrecomp-LICENSE.txt": os.path.join(TOOLKIT, "LICENSE"),
         "licenses/xboxrecomp-NOTICE.txt": os.path.join(TOOLKIT, "NOTICE"),
         "licenses/LGPL-2.1.txt": os.path.join(TOOLKIT, "LICENSES", "LGPL-2.1.txt"),
+        # glslang is linked in for the Vulkan renderer (xboxrecomp NOTICE).
+        "licenses/glslang-LICENSE.txt": os.path.join(ROOT, "licenses", "glslang-LICENSE.txt"),
         "librashader.dll": os.path.join(lib, "librashader.dll"),
         "licenses/librashader-LICENSE.txt": os.path.join(lib, "LICENSE.md"),
         "licenses/librashader-SOURCE.txt": os.path.join(lib, "SOURCE.txt"),

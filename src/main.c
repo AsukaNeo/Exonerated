@@ -149,7 +149,8 @@ static void dr_default_env(void)
         if (!getenv(defaults[i][0]))
             _putenv_s(defaults[i][0], defaults[i][1]);
 
-    /* The renderer: the GPU back end unless [display] renderer=software.
+    /* The renderer: the GPU back end (Direct3D 11, or Vulkan with
+     * [display] renderer=vulkan) unless [display] renderer=software.
      * Settled here, before anything asks, because the back end is chosen
      * once. The ini is the one the window reads (fb_present.c): RECOMP_INI,
      * then the working directory, then beside the exe. DR_PB_BACKEND_SET
@@ -178,7 +179,8 @@ static void dr_default_env(void)
             }
         }
         GetPrivateProfileStringA("display", "renderer", "gpu", val, sizeof val, ini);
-        _putenv_s("RECOMP_PB_BACKEND", _stricmp(val, "software") ? "d3d11" : "cpu");
+        _putenv_s("RECOMP_PB_BACKEND", !_stricmp(val, "software") ? "cpu"
+                                       : !_stricmp(val, "vulkan") ? "vulkan" : "d3d11");
         _putenv_s("DR_PB_BACKEND_SET", "1");
     }
 }
@@ -346,8 +348,10 @@ static void dr_launcher(void)
     if (!on)
         return;
     xbox_LauncherRun(DR_VERSION);
-    if (getenv("DR_PB_BACKEND_SET"))
-        _putenv_s("RECOMP_PB_BACKEND", xbox_FramebufferWindowGpu() ? "d3d11" : "cpu");
+    if (getenv("DR_PB_BACKEND_SET")) {
+        int gpu = xbox_FramebufferWindowGpu();      /* 0 software, 1 D3D11, 2 Vulkan */
+        _putenv_s("RECOMP_PB_BACKEND", gpu == 2 ? "vulkan" : gpu ? "d3d11" : "cpu");
+    }
 }
 
 /* ── Forward declarations ──────────────────────────────────── */

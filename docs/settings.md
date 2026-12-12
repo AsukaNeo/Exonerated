@@ -65,7 +65,7 @@ shows what was actually used.
 
 ```ini
 [display]
-renderer=gpu       ; gpu (Direct3D 11, the default) or software
+renderer=gpu       ; gpu (Direct3D 11, the default), vulkan or software
 vsync=1            ; 0 turns vsync off
 filter=sharp       ; sharp, bilinear or nearest, for scaling up to the window
 scale=fit          ; fit (4:3 with bars), integer or stretch
@@ -104,7 +104,7 @@ skip_intros=0      ; 1 starts at the title screen, without the intro movies
 
 The environment variable for each one is its name in capitals with `RECOMP_`
 in front, for example `RECOMP_RENDER_SCALE=2`. A few have their own names: the
-renderer is `RECOMP_PB_BACKEND=d3d11` or `cpu`, `mode` is `RECOMP_DISPLAY_MODE`,
+renderer is `RECOMP_PB_BACKEND=d3d11`, `vulkan` or `cpu`, `mode` is `RECOMP_DISPLAY_MODE`,
 `pause_on_focus_loss` is `RECOMP_FOCUS_PAUSE`, `deadzone` is
 `RECOMP_PAD_DEADZONE`, `square_stick` is `RECOMP_PAD_SQUARE` and
 `playstation` is `RECOMP_PAD_PLAYSTATION`.

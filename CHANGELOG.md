@@ -5,6 +5,14 @@ page has the zips.
 
 ## Unreleased
 
+- **A Vulkan renderer to try.** Settings > Graphics > Renderer now offers
+  GPU (Vulkan) beside GPU (Direct3D 11), which is still the default and
+  what it falls back to (`renderer=vulkan` in the ini). Both hold full speed in a
+  match. `build.bat` downloads what it needs, so the Vulkan SDK isn't
+  required.
+- **Smoother frame generation.** Motion frame generation picks the motion
+  for each pixel among its neighbours and searches at quarter-pixel
+  steps, so edges stay sharper and the HUD stays still.
 - **A pixel fire** burns along the bottom of the title card and its settings
   screen. It's light on the CPU, and "Title fire" on the System tab turns it
   off. Ported from Sprite Fusion's fire effect by Hugo Duprez (MIT).
