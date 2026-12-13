@@ -5,6 +5,21 @@ page has the zips.
 
 ## Unreleased
 
+- **Sharper HUD and menus at high resolutions.** Settings > Graphics >
+  HUD and menu upscaling redraws the game's 2D art 2x or 4x larger with
+  Super-xBR (from AntBox), so text and icons no longer look soft at a high
+  render resolution. It's done in the background, so nothing stutters.
+- **Brightness setting** on the Graphics tab, 50% to 150%.
+- **Seven more shader presets:** crt-hyllian-3d, crt-nobody,
+  crt-beans-fast, newpixie-mini, scanlines, adaptive-sharpen and NVIDIA
+  NIS. All are permissively licensed.
+- **Renderer fixes for the other ports:** alpha-tested cut-outs (fences,
+  foliage) keep their shape in the distance, and bloom passes read a
+  properly averaged image at high render resolutions. Exonerated has
+  little of either, so its picture is unchanged.
+- **Hitch log:** a frame that stays on screen far longer than usual now gets
+  its own `[HITCH]` line in the log, with the time, to help match a report
+  to what was seen.
 - **Vulkan is the new default renderer.** It needs a little less of the
   CPU and GPU than Direct3D 11, which helps on lower-spec PCs, and it's the
   way towards Linux. Direct3D 11 is still under Settings > Graphics >

@@ -15,10 +15,10 @@ index 6138405..2d81120 100644
  # Provides link-time libraries for statically recompiled Xbox games.
  # Pattern: extract emulator subsystems (xemu) into reusable static libraries.
 diff --git a/NOTICE b/NOTICE
-index a47ab74..1348794 100644
+index a47ab74..90183fd 100644
 --- a/NOTICE
 +++ b/NOTICE
-@@ -1,88 +1,214 @@
+@@ -1,88 +1,234 @@
 -xboxrecomp — third-party attribution
 -====================================
 -
@@ -201,6 +201,26 @@ index a47ab74..1348794 100644
 +    src/d3d/nv2a_shader_cpu.h      shared CPU helpers
 +
 +  Nothing from that repository's src/apu/dsp/ (GPL) is included.
++
++
++MIT — AntBox's 2D art scaler and alpha-tested mip levels (GPU back end)
++-----------------------------------------------------------------------
++
++  AntBox, commit af4381c. "Copyright (c) 2026 sp00nz". The licence is
++  the one in the next section, and src/kernel/texscale/LICENSE.txt.
++
++    src/kernel/texscale/nv2a_texscale.c   the scalers and mip builder,
++                                          unchanged; the setting, store and
++                                          statistics code left out
++    src/kernel/texscale/nv2a_texscale.h   cut down to match
++    src/kernel/texscale/nv2a_texmip.c     nv2a_texmip_cutout() unchanged;
++                                          nv2a_texmip_cut_ref() rewritten
++                                          for this back end's alpha test
++    src/kernel/texscale/nv2a_texmip.h     cut down to match
++
++  (texscale/VENDORED.txt has the details.) nv2a_texscale.c holds
++  Hyllian's Super-xBR, under its own MIT notice, kept at the top of the
++  file: "Copyright (c) 2015 Hyllian - sergiogdb@gmail.com".
 +
 +
 +MIT — AntBox's Vulkan loader (Vulkan back end)
@@ -2449,10 +2469,10 @@ index 260fa3f..baf6973 100644
  /* The POSIX SDL presenter owns event pumping while its main-thread window is
   * active, and keeps SDL alive at shutdown while controller handles are open. */
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index 84634eb..0ef72ca 100644
+index 84634eb..533db24 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
-@@ -1,69 +1,168 @@
+@@ -1,69 +1,170 @@
 -cmake_minimum_required(VERSION 3.20)
 -
 -# Xbox Kernel Replacement Layer
@@ -2668,6 +2688,8 @@ index 84634eb..0ef72ca 100644
 +    else()
 +        target_sources(xbox_kernel PRIVATE nv2a_gpu_d3d11.cpp)
 +    endif()
++    # Super-xBR for the 2D art and alpha-tested mip levels (from AntBox, MIT: texscale/VENDORED.txt).
++    target_sources(xbox_kernel PRIVATE texscale/nv2a_texscale.c texscale/nv2a_texmip.c)
 +    # platform is an INTERFACE target on Windows: it contributes the src/
 +    # include path that "platform/xbox_winnt.h" resolves against.
 +    target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
@@ -5143,10 +5165,10 @@ index 0000000..d0b2adc
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..e866b33
+index 0000000..47d27d5
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4132 @@
+@@ -0,0 +1,4450 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -5165,6 +5187,14 @@ index 0000000..e866b33
 +#include <algorithm>
 +#include <set>
 +#include <unordered_map>
++#include <unordered_set>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <condition_variable>
++#include <thread>
++#include "texscale/nv2a_texscale.h"
++#include "texscale/nv2a_texmip.h"
 +#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 +#include <emmintrin.h>
 +
@@ -5218,7 +5248,7 @@ index 0000000..e866b33
 +    uint64_t sync_calls, target_evictions;
 +    uint64_t native_clears, clear_fallbacks;
 +    uint64_t stream_discards, stream_appends;
-+    uint64_t alias_copies, alias_copy_bytes, alias_copy_reuses, texture_alias_syncs;
++    uint64_t alias_copies, alias_copy_bytes, alias_copy_reuses, texture_alias_syncs, reduce_copies;
 +    uint64_t compatible_target_views, partial_target_clears, target_layout_syncs;
 +    uint64_t memcmp_bytes, scan_fallbacks, scan_steps;
 +    uint64_t texture_calls, surface_scan_iters, surface_count, depth_surface_count;
@@ -5497,6 +5527,13 @@ index 0000000..e866b33
 +    ComPtr<ID3D11Texture2D> resolve, upload;
 +    ComPtr<ID3D11RenderTargetView> resolve_target;
 +    ComPtr<ID3D11ShaderResourceView> upload_view;
++    /* Render scale above 1: an area-averaged guest-size copy, for a post
++     * effect that reads this target into a smaller one (reduced_view). */
++    ComPtr<ID3D11Texture2D> reduced;
++    ComPtr<ID3D11RenderTargetView> reduced_target;
++    ComPtr<ID3D11ShaderResourceView> reduced_view;
++    uint64_t reduced_content = 0, reduced_frame = 0;
++    uint32_t reduced_scale = 0;
 +};
 +
 +struct CachedTexture {
@@ -5506,6 +5543,10 @@ index 0000000..e866b33
 +    uint64_t bytes;
 +    uint64_t validated_serial;   /* frame serial this entry's memcmp last matched */
 +    bool force_validate;         /* a GPU blit overwrote this image; re-check now */
++    uint32_t ui_factor;          /* 2D art upscaling: 0, or the factor it was made for */
++    uint64_t ui_key;             /* its job in the upscaler (ui_enqueue) */
++    bool ui_ready;               /* the upscaled picture is in (or the scaler refused it) */
++    uint32_t mip_cut;            /* levels made for this alpha test (nv2a_texmip_cut_ref); 0: the title's */
 +    std::vector<uint8_t> source_snapshot;
 +    ComPtr<ID3D11ShaderResourceView> view;
 +};
@@ -7413,6 +7454,8 @@ index 0000000..e866b33
 + * (synchronous) path that is the buffer just published; with RECOMP_ASYNC_FLIP
 + * it is the previous frame's buffer, resolved without a GPU wait. */
 +static void apply_render_scale_change(void);
++/* The guest size of the surface last shown: what a 2D draw draws into. */
++static uint32_t s_frame_width = 640, s_frame_height = 480;
 +
 +extern "C" uint32_t nv2a_gpu_flip(const void *presented, size_t bytes, uint32_t va, uint32_t pitch)
 +{
@@ -7440,6 +7483,10 @@ index 0000000..e866b33
 +    for (auto &stream : vertex_streams) release_stream(stream);
 +    release_stream(constant_stream);
 +    present_to_window(presented);
++    if (Surface *frame = surface_for_memory(presented)) {
++        s_frame_width = frame->width;
++        s_frame_height = frame->height;
++    }
 +    s_texture_validate_serial++;
 +    for (auto &surface : surfaces)
 +        if (!surface.dirty) surface.needs_refresh = true;
@@ -7864,7 +7911,248 @@ index 0000000..e866b33
 +    }
 +}
 +
-+static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, const Surface &destination)
++/* ── Reductions of a scaled target ─────────────────────────────────────
++ * A title's post effect (bloom, glow) reads a whole target into a smaller one
++ * with a few taps placed on the title's texels: at 1x they cover the source,
++ * at a render scale they hit a few host texels of each title texel and skip
++ * the rest, so the result is coarser than at 1x and flickers as the picture
++ * moves. A draw that samples a scaled target into a target smaller than it
++ * both ways (in guest pixels) reads instead an area-averaged copy at the
++ * guest's size. Same-size passes, enlargements and a pass smaller one way
++ * only keep the scaled texture: the last is how a title resolves its 2x-wide
++ * anti-aliased frame (Deathrow's 1280x480 into 640x480), which must keep the
++ * render scale. At 1x nothing changes. After AntBox's rt_reduced (BO-178),
++ * which also takes one-way reductions. RECOMP_RT_REDUCE=0 turns it off. */
++static bool rt_reduce_enabled()
++{
++    static const bool enabled = []() {
++        const char *value = std::getenv("RECOMP_RT_REDUCE");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    return enabled;
++}
++
++static ComPtr<ID3D11PixelShader> reduce_pixel[RECOMP_RENDER_SCALE_MAX + 1];
++static bool reduce_broken;
++
++static ID3D11ShaderResourceView *reduced_view(Surface &source)
++{
++    uint32_t scale = render_scale();
++    if (reduce_broken || scale < 2 || scale > RECOMP_RENDER_SCALE_MAX || !blit_ready()) return nullptr;
++    if (source.reduced_view && source.reduced_scale == scale && source.reduced_content == source.content_serial &&
++        source.reduced_frame == s_texture_validate_serial)
++        return source.reduced_view.Get();
++    if (!reduce_pixel[scale]) {
++        static const char text[] =
++            "Texture2D source:register(t0);"
++            "float4 main(float4 p:SV_Position):SV_Target{"
++            "int2 o=int2(p.xy)*S;float4 sum=0;"
++            "[unroll]for(int y=0;y<S;y++)[unroll]for(int x=0;x<S;x++)sum+=source.Load(int3(o+int2(x,y),0));"
++            "return sum/(S*S);}";
++        char value[4];
++        std::snprintf(value, sizeof value, "%u", scale);
++        D3D_SHADER_MACRO macros[] = {{"S", value}, {nullptr, nullptr}};
++        ComPtr<ID3DBlob> code, errors;
++        HRESULT result = D3DCompile(text, sizeof text - 1, "NV2A reduce", macros, nullptr, "main", "ps_5_0",
++                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
++        if (FAILED(result) || FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
++                                                                nullptr, &reduce_pixel[scale]))) {
++            std::fprintf(stderr, "[GPU-D3D11] reduce shader failed (0x%08X)%s%s\n", (unsigned)result,
++                         errors ? ": " : "", errors ? (const char *)errors->GetBufferPointer() : "");
++            reduce_broken = true;
++            return nullptr;
++        }
++    }
++    if (source.reduced_scale != scale) {
++        source.reduced.Reset(); source.reduced_target.Reset(); source.reduced_view.Reset();
++    }
++    if (!source.reduced_view) {
++        /* Colour surfaces are B8G8R8A8 (get_surface). */
++        if (!guest_sized_texture(source.width, source.height, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
++                                 source.reduced) ||
++            FAILED(device->CreateRenderTargetView(source.reduced.Get(), nullptr, &source.reduced_target)) ||
++            FAILED(device->CreateShaderResourceView(source.reduced.Get(), nullptr, &source.reduced_view))) {
++            std::fprintf(stderr, "[GPU-D3D11] reduce target %ux%u failed\n", source.width, source.height);
++            source.reduced.Reset(); source.reduced_target.Reset(); source.reduced_view.Reset();
++            reduce_broken = true;
++            return nullptr;
++        }
++        source.reduced_scale = scale;
++    }
++    BlitPipeline &p = blit_pipeline;
++    for (auto &stream : vertex_streams) release_stream(stream);
++    release_stream(constant_stream);
++    release_stream(index_stream);
++    ID3D11ShaderResourceView *none[12] = {};
++    context->PSSetShaderResources(0, 12, none);
++    ID3D11RenderTargetView *target = source.reduced_target.Get();
++    context->OMSetRenderTargets(1, &target, nullptr);
++    context->OMSetBlendState(p.blend.Get(), nullptr, UINT_MAX);
++    context->OMSetDepthStencilState(p.no_depth.Get(), 0);
++    context->IASetInputLayout(nullptr);
++    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    context->VSSetShader(p.vertex.Get(), nullptr, 0);
++    context->GSSetShader(nullptr, nullptr, 0);
++    context->PSSetShader(reduce_pixel[scale].Get(), nullptr, 0);
++    ID3D11ShaderResourceView *input = source.view.Get();
++    context->PSSetShaderResources(0, 1, &input);
++    D3D11_VIEWPORT viewport = {0, 0, (float)source.width, (float)source.height, 0, 1};
++    D3D11_RECT clip = {0, 0, (LONG)source.width, (LONG)source.height};
++    context->RSSetState(p.raster.Get());
++    context->RSSetViewports(1, &viewport);
++    context->RSSetScissorRects(1, &clip);
++    context->Draw(3, 0);
++    context->PSSetShaderResources(0, 1, none);
++    context->OMSetRenderTargets(0, nullptr, nullptr);
++    source.reduced_content = source.content_serial;
++    source.reduced_frame = s_texture_validate_serial;
++    gpu_timing.reduce_copies++;
++    static unsigned shown;
++    if (shown++ < 4)
++        std::fprintf(stderr, "[GPU-D3D11] reduction: %ux%u target read at its guest size (x%u averaged)\n",
++                     source.width, source.height, scale);
++    return source.reduced_view.Get();
++}
++
++/* ── 2D art upscaling ──────────────────────────────────────────────────
++ * [display] ui_scale (RECOMP_UI_SCALE, fb_present.c): 2 or 4. A texture a 2D
++ * draw binds (the HUD, menus and fonts: no depth test, into the frame's own
++ * surface) is scaled that much with Super-xBR (texscale/, from AntBox) on
++ * worker threads. The title's own texture is drawn until the scaled one is
++ * ready, so a new texture never stalls a frame. The title samples with
++ * normalised coordinates, so a larger texture needs no other change; linear
++ * textures (video frames, screen copies), cube maps, volumes, mipmapped and
++ * larger than 512x512 ones are left alone. Rule after AntBox's
++ * nv2a_texscale_draw_is_2d. */
++extern "C" int xbox_FramebufferWindowUiScale(void);
++
++static uint32_t ui_scale_for_draw(const Nv2aGpuDraw &state, const Surface &target)
++{
++    int factor = xbox_FramebufferWindowUiScale();
++    if ((factor != 2 && factor != 4) || state.depth_enable) return 0;
++    return target.width >= s_frame_width && target.height * 8u >= s_frame_height * 7u ? (uint32_t)factor : 0;
++}
++
++struct UiScaleJob {
++    uint64_t key;
++    uint32_t width, height, factor;
++    std::vector<uint32_t> texels;
++};
++struct UiScaler {
++    std::mutex lock;
++    std::condition_variable wake;
++    std::deque<UiScaleJob> queue;
++    std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint32_t>>> done;
++    std::unordered_set<uint64_t> busy, failed;
++    size_t done_bytes = 0;
++    bool started = false;
++};
++/* Never destroyed: its workers run until the process ends. */
++static UiScaler &ui_scaler()
++{
++    static UiScaler *scaler = new UiScaler;
++    return *scaler;
++}
++
++static void ui_worker()
++{
++    UiScaler &u = ui_scaler();
++    for (;;) {
++        UiScaleJob job;
++        {
++            std::unique_lock<std::mutex> hold(u.lock);
++            u.wake.wait(hold, [&] { return !u.queue.empty(); });
++            job = std::move(u.queue.front());
++            u.queue.pop_front();
++        }
++        auto out = std::make_shared<std::vector<uint32_t>>((size_t)job.width * job.factor * job.height * job.factor);
++        auto start = std::chrono::steady_clock::now();
++        int ok = nv2a_texscale(job.texels.data(), job.width, job.height, job.factor, NV2A_TEXSCALE_SUPERXBR, out->data());
++        long long ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
++        static unsigned shown;
++        if (shown++ < 24)
++            std::fprintf(stderr, "[GPU-UI] %ux%u x%u %s in %lld ms\n", job.width, job.height, job.factor,
++                         ok ? "scaled" : "refused", ms);
++        std::lock_guard<std::mutex> hold(u.lock);
++        u.busy.erase(job.key);
++        if (!ok) { u.failed.insert(job.key); continue; }
++        /* A bound on what is kept for textures made again later: past it,
++         * start over (what is drawn now has taken its result already). */
++        if (u.done_bytes > 96ull * 1024 * 1024) { u.done.clear(); u.done_bytes = 0; }
++        u.done_bytes += out->size() * 4;
++        u.done[job.key] = std::move(out);
++    }
++}
++
++/* Queue level 0 of a texture (A8R8G8B8, width x height) for scaling; returns
++ * the job's key, which is its content's. */
++static uint64_t ui_enqueue(const uint32_t *texels, uint32_t width, uint32_t height, uint32_t factor)
++{
++    uint64_t key = 1469598103934665603ull ^ ((uint64_t)width << 40 | (uint64_t)height << 8 | factor);
++    size_t count = (size_t)width * height;
++    for (size_t i = 0; i < count; i++) key = (key ^ texels[i]) * 1099511628211ull;
++    if (!key) key = 1;
++    UiScaler &u = ui_scaler();
++    std::lock_guard<std::mutex> hold(u.lock);
++    if (u.done.count(key) || u.busy.count(key) || u.failed.count(key)) return key;
++    if (!u.started) {
++        u.started = true;
++        for (int i = 0; i < 2; i++) std::thread(ui_worker).detach();
++    }
++    u.busy.insert(key);
++    u.queue.push_back(UiScaleJob{key, width, height, factor, std::vector<uint32_t>(texels, texels + count)});
++    u.wake.notify_one();
++    return key;
++}
++
++/* The view to draw a cached texture with: once its upscaled picture is ready,
++ * the entry's texture is replaced by one that size. */
++static ID3D11ShaderResourceView *ui_poll(CachedTexture &texture)
++{
++    if (!texture.ui_factor || texture.ui_ready) return texture.view.Get();
++    std::shared_ptr<const std::vector<uint32_t>> picture;
++    {
++        UiScaler &u = ui_scaler();
++        std::lock_guard<std::mutex> hold(u.lock);
++        auto found = u.done.find(texture.ui_key);
++        if (found != u.done.end()) picture = found->second;
++        else if (u.failed.count(texture.ui_key)) texture.ui_ready = true;
++        else if (!u.busy.count(texture.ui_key)) texture.ui_ready = true;   /* dropped: keep the title's */
++    }
++    if (!picture) return texture.view.Get();
++    texture.ui_ready = true;
++    D3D11_TEXTURE2D_DESC description = {};
++    description.Width = texture.width * texture.ui_factor;
++    description.Height = texture.height * texture.ui_factor;
++    description.MipLevels = 1; description.ArraySize = 1;
++    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    description.SampleDesc.Count = 1; description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    D3D11_SUBRESOURCE_DATA data = {picture->data(), description.Width * 4, 0};
++    ComPtr<ID3D11Texture2D> scaled;
++    ComPtr<ID3D11ShaderResourceView> view;
++    if (FAILED(device->CreateTexture2D(&description, &data, &scaled)) ||
++        FAILED(device->CreateShaderResourceView(scaled.Get(), nullptr, &view)))
++        return texture.view.Get();
++    texture.view = view;
++    texture.bytes += (uint64_t)description.Width * description.Height * 4;
++    gpu_timing.texture_created++;
++    return texture.view.Get();
++}
++
++/* Alpha-tested cut-outs keep their coverage in the distance: their lower mip
++ * levels are made again from level 0 (texscale/nv2a_texmip.c, from AntBox).
++ * On unless RECOMP_ALPHA_MIPS=0. */
++static bool alpha_mips_enabled()
++{
++    static const bool enabled = []() {
++        const char *value = std::getenv("RECOMP_ALPHA_MIPS");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    return enabled;
++}
++
++static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, const Surface &destination, uint32_t ui_factor,
++                                             uint32_t cut)
 +{
 +    GpuTimer texture_timer(gpu_timing.texture);
 +    gpu_timing.texture_calls++;
@@ -7882,6 +8170,9 @@ index 0000000..e866b33
 +    dimension = std::max(dimension, binding.depth);
 +    while (dimension > 1) { dimension >>= 1; maximum_levels++; }
 +    if (levels > maximum_levels || (levels > 1 && (!binding.decode_level || binding.linear))) return nullptr;
++    uint32_t ui = ui_factor && levels == 1 && !binding.cube && !binding.depth && !binding.linear &&
++                  (uint64_t)binding.width * binding.height <= NV2A_TEXSCALE_MAX_TEXELS ? ui_factor : 0;
++    uint32_t mip_cut = cut && levels > 1 && !binding.cube && !binding.depth && alpha_mips_enabled() ? cut : 0;
 +    if (binding.cube && (binding.width != binding.height || !binding.face_stride ||
 +        (uint64_t)binding.face_stride * 6 > binding.source_bytes)) return nullptr;
 +    uintptr_t begin = (uintptr_t)binding.source, end = begin + binding.source_bytes;
@@ -8042,6 +8333,9 @@ index 0000000..e866b33
 +        if (!direct->dirty)
 +            refresh_surface(*direct);
 +        gx16_note(binding, "direct");                        /* [gx16] */
++        if (render_scale() > 1 && direct != &destination && rt_reduce_enabled() &&
++            destination.width < direct->width && destination.height < direct->height)
++            if (ID3D11ShaderResourceView *reduced = reduced_view(*direct)) return reduced;
 +        return direct->view.Get();
 +    }
 +    CachedTexture *refresh = nullptr;
@@ -8058,6 +8352,7 @@ index 0000000..e866b33
 +                   texture.cube == binding.cube && texture.depth == binding.depth &&
 +                   texture.pitch == binding.pitch && texture.linear == binding.linear &&
 +                   texture.face_stride == binding.face_stride && texture.mip_levels == levels &&
++                   texture.ui_factor == ui && texture.mip_cut == mip_cut &&
 +                   texture.source_snapshot.size() == binding.source_bytes;
 +        };
 +        auto check = [&](CachedTexture &texture) -> ID3D11ShaderResourceView * {
@@ -8065,7 +8360,7 @@ index 0000000..e866b33
 +             * GPU blit overwrote it since, which forces a fresh compare. */
 +            if (tex_validate_once() && !texture.force_validate &&
 +                    texture.validated_serial == s_texture_validate_serial)
-+                return texture.view.Get();
++                return ui_poll(texture);
 +            gpu_timing.memcmp_bytes += binding.source_bytes;
 +            if (hash_debug() && binding.source_bytes >= 262144u) {
 +                static std::vector<uintptr_t> seen;
@@ -8088,7 +8383,7 @@ index 0000000..e866b33
 +            if (std::memcmp(texture.source_snapshot.data(), binding.source, binding.source_bytes) == 0) {
 +                texture.validated_serial = s_texture_validate_serial;
 +                texture.force_validate = false;
-+                return texture.view.Get();
++                return ui_poll(texture);
 +            }
 +            refresh = &texture;
 +            return nullptr;
@@ -8114,8 +8409,8 @@ index 0000000..e866b33
 +                         binding.format == 0xF ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
 +    uint32_t block_bytes = binding.format == 0xC ? 8 : 16;
 +    bool compressed = format != DXGI_FORMAT_B8G8R8A8_UNORM;
-+    if (compressed && (binding.width % 4 || binding.height % 4)) {
-+        compressed = false; format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    if (ui || mip_cut || (compressed && (binding.width % 4 || binding.height % 4))) {
++        compressed = false; format = DXGI_FORMAT_B8G8R8A8_UNORM;   /* the scaler wants texels */
 +    }
 +    if (binding.depth) {
 +        // D3D11 block-compressed resources are 2D; volumes need decoded texels.
@@ -8199,7 +8494,47 @@ index 0000000..e866b33
 +            if (depth > 1) depth >>= 1;
 +        }
 +    }
++    if (mip_cut) {
++        /* The scaler wants every level in one block, level 0 first. */
++        std::vector<uint32_t> block;
++        for (uint32_t level = 0; level < levels; level++)
++            block.insert(block.end(), pixels[level].begin(), pixels[level].end());
++        if (nv2a_texmip_cutout(block.data(), binding.width, binding.height, levels, mip_cut)) {
++            size_t at = 0;
++            for (uint32_t level = 0; level < levels; level++) {
++                std::copy(block.begin() + at, block.begin() + at + pixels[level].size(), pixels[level].begin());
++                at += pixels[level].size();
++            }
++            static unsigned shown;
++            if (shown++ < 8)
++                std::fprintf(stderr, "[GPU-MIPS] %ux%u, %u levels: coverage kept for alpha %s %u\n",
++                             binding.width, binding.height, levels, (mip_cut & 0x100u) ? ">=" : ">",
++                             (mip_cut & 0xFFu) - 1u);
++        }
++    }
 +    gx16_note(binding, refresh ? "refresh" : "upload");        /* [gx16] */
++    if (refresh && refresh->ui_factor) {
++        /* Upscaled: its texture is no longer the guest's size. Start again at
++         * the guest's, and scale the new picture. */
++        ComPtr<ID3D11Texture2D> plain;
++        ComPtr<ID3D11ShaderResourceView> view;
++        D3D11_TEXTURE2D_DESC description = {};
++        description.Width = binding.width; description.Height = binding.height;
++        description.MipLevels = 1; description.ArraySize = 1; description.Format = format;
++        description.SampleDesc.Count = 1; description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        if (FAILED(device->CreateTexture2D(&description, data.data(), &plain)) ||
++            FAILED(device->CreateShaderResourceView(plain.Get(), nullptr, &view))) {
++            gpu_timing.texture_create_failures++;
++            return nullptr;
++        }
++        refresh->view = view;
++        refresh->ui_key = ui_enqueue(pixels[0].data(), binding.width, binding.height, refresh->ui_factor);
++        refresh->ui_ready = false;
++        refresh->source_snapshot.assign(binding.source, binding.source + binding.source_bytes);
++        refresh->validated_serial = s_texture_validate_serial;
++        gpu_timing.texture_updated++;
++        return ui_poll(*refresh);
++    }
 +    if (refresh) {
 +        ComPtr<ID3D11Resource> resource;
 +        refresh->view->GetResource(&resource);
@@ -8224,6 +8559,9 @@ index 0000000..e866b33
 +    entry.cube = binding.cube;
 +    entry.depth = binding.depth;
 +    entry.mip_levels = levels; entry.bytes = resource_bytes;
++    entry.ui_factor = ui;
++    entry.mip_cut = mip_cut;
++    if (ui) entry.ui_key = ui_enqueue(pixels[0].data(), binding.width, binding.height, ui);
 +    entry.validated_serial = s_texture_validate_serial;
 +    if (binding.depth) {
 +        D3D11_TEXTURE3D_DESC volume_description = {};
@@ -8928,6 +9266,8 @@ index 0000000..e866b33
 +        constants.stages[stage][2] = state->combiners.rgb_output[stage]; constants.stages[stage][3] = state->combiners.alpha_output[stage];
 +    }
 +    phase_timer.next_phase(gpu_timing.draw_textures);
++    const uint32_t ui_factor = ui_scale_for_draw(*state, *surface);
++    const uint32_t mip_cut = nv2a_texmip_cut_ref(state->alpha_enable != 0, state->alpha_function, state->alpha_reference);
 +    for (uint32_t stage = 0; stage < 4; stage++) {
 +        uint32_t mode = (state->stage_program >> (stage * 5)) & 31;
 +        bool dependent = mode == 15 || mode == 16;
@@ -9034,7 +9374,7 @@ index 0000000..e866b33
 +            if ((mode == 1 || mode == 2) && vertices[vertex].texture[stage][3] == 0) return reject("zero projective texture coordinate");
 +        }
 +        if (!binding.source_bytes) return reject("missing texture data");
-+        views[stage] = get_texture(binding, *surface);
++        views[stage] = get_texture(binding, *surface, ui_factor, mip_cut);
 +        if (!views[stage]) return reject("texture upload or resource alias");
 +        if (!make_sampler(binding, samplers[stage])) {
 +            static unsigned sampler_shown;
@@ -13754,6 +14094,954 @@ index bacf505..7281540 100644
 +uint32_t nv2a_vsh_start(void);
 +
  #endif
+diff --git a/src/kernel/texscale/LICENSE.txt b/src/kernel/texscale/LICENSE.txt
+new file mode 100644
+index 0000000..17c5210
+--- /dev/null
++++ b/src/kernel/texscale/LICENSE.txt
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 sp00nz
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/src/kernel/texscale/VENDORED.txt b/src/kernel/texscale/VENDORED.txt
+new file mode 100644
+index 0000000..575c077
+--- /dev/null
++++ b/src/kernel/texscale/VENDORED.txt
+@@ -0,0 +1,14 @@
++nv2a_texscale.c and nv2a_texscale.h come from AntBox
++(https://github.com/AntAir267/antbox, commit af4381c, src/kernel/), MIT
++(LICENSE.txt, copyright sp00nz). Super-xBR inside them is Hyllian's, MIT
++(its notice is at the top of nv2a_texscale.c).
++
++Changes: the .c keeps the scalers, the mip builder and has_alpha; the
++setting, generation and statistics code (C11 atomics, recomp_env) was left
++out, as was nv2a_texscale_store.c. The header was rewritten to match.
++The scaler code itself is unmodified.
++
++nv2a_texmip.c and nv2a_texmip.h are from the same AntBox commit. In the
++.c, nv2a_texmip_cutout() and passes() are unmodified. nv2a_texmip_cut_ref()
++was rewritten for this back end's GL comparison values. The mode, apply and
++statistics code was left out. The header was cut to match.
+diff --git a/src/kernel/texscale/nv2a_texmip.c b/src/kernel/texscale/nv2a_texmip.c
+new file mode 100644
+index 0000000..9dccd4f
+--- /dev/null
++++ b/src/kernel/texscale/nv2a_texmip.c
+@@ -0,0 +1,159 @@
++/**
++ * nv2a_texmip.c - the lower levels of an alpha-tested texture, made again.
++ * See nv2a_texmip.h.
++ *
++ * From AntBox (github.com/AntAir267/antbox, af4381c, MIT: LICENSE.txt here).
++ * nv2a_texmip_cutout() and passes() are AntBox's, unmodified;
++ * nv2a_texmip_cut_ref() takes the GL comparison values this toolkit's back
++ * end keeps (0x200 never ... 0x207 always) in place of AntBox's state
++ * helpers, and the mode, apply and statistics code is left out.
++ */
++#include "nv2a_texmip.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++uint32_t nv2a_texmip_cut_ref(int atest_enable, uint32_t gl_func, uint32_t ref)
++{
++    ref &= 0xFFu;
++    if (!atest_enable || ref == 0 || ref == 255 || (gl_func != 0x204 && gl_func != 0x206))
++        return 0;
++    return (1u + ref) | (gl_func == 0x206 ? 0x100u : 0u);
++}
++
++static int passes(uint32_t a, uint32_t cut)
++{
++    uint32_t ref = (cut & 0xFFu) - 1u;
++    return (cut & 0x100u) ? a >= ref : a > ref;
++}
++
++/* The alpha threshold histogram: a level's box-filtered alpha in 4096 steps. */
++#define BINS 4096
++
++int nv2a_texmip_cutout(uint32_t *texels, uint32_t w, uint32_t h, uint32_t levels,
++                       uint32_t cut)
++{
++    size_t n0 = (size_t)w * h, pass0 = 0, i;
++    float *cur, *next, *col, *ncol;      /* alpha; colour premultiplied by it */
++    uint32_t *hist, *dst = texels, l, cw = w, ch = h;
++    float ref, c0;
++
++    if (levels < 2 || !cut || !n0 || w > 4096 || h > 4096)
++        return 0;
++    for (i = 0; i < n0; i++)
++        pass0 += (size_t)passes(texels[i] >> 24, cut);
++    if (pass0 == 0 || pass0 == n0)
++        return 0;
++    c0 = (float)pass0 / (float)n0;
++    ref = (float)((cut & 0xFFu) - 1u);
++    /* One block: two alpha planes (this level and the next) and two colour
++     * planes of three channels, each as large as level 0 (the next level
++     * needs a quarter; level 0's size keeps the arithmetic simple). */
++    cur = (float *)malloc(n0 * 8 * sizeof(float));
++    hist = (uint32_t *)malloc(BINS * sizeof(uint32_t));
++    if (!cur || !hist) {
++        free(cur);
++        free(hist);
++        return 0;
++    }
++    next = cur + n0;
++    col = next + n0;
++    ncol = col + 3 * n0;
++    for (i = 0; i < n0; i++) {
++        uint32_t t = texels[i];
++        float a = (float)(t >> 24) / 255.0f;
++        cur[i] = a;
++        col[3 * i + 0] = (float)((t >> 16) & 0xFFu) * a;
++        col[3 * i + 1] = (float)((t >> 8) & 0xFFu) * a;
++        col[3 * i + 2] = (float)(t & 0xFFu) * a;
++    }
++    for (l = 1; l < levels; l++) {
++        uint32_t dw = cw > 1 ? cw / 2 : 1, dh = ch > 1 ? ch / 2 : 1, x, y, b;
++        size_t dn = (size_t)dw * dh, k, want, sum;
++        float s, t, *sw;
++
++        dst += (size_t)cw * ch;
++        /* 2x2 box (a level of width or height 1 repeats its only row or
++         * column, as nv2a_texrep's remip). Colour stays premultiplied. */
++        for (y = 0; y < dh; y++) {
++            uint32_t y0 = ch > 1 ? 2 * y : 0, y1 = ch > 1 ? 2 * y + 1 : 0;
++            for (x = 0; x < dw; x++) {
++                uint32_t x0 = cw > 1 ? 2 * x : 0, x1 = cw > 1 ? 2 * x + 1 : 0, c;
++                size_t a = (size_t)y0 * cw + x0, bb = (size_t)y0 * cw + x1;
++                size_t cc = (size_t)y1 * cw + x0, d = (size_t)y1 * cw + x1;
++                size_t o = (size_t)y * dw + x;
++                next[o] = (cur[a] + cur[bb] + cur[cc] + cur[d]) * 0.25f;
++                for (c = 0; c < 3; c++)
++                    ncol[3 * o + c] = (col[3 * a + c] + col[3 * bb + c] + col[3 * cc + c]
++                                       + col[3 * d + c]) * 0.25f;
++            }
++        }
++        /* The scale: the texel whose alpha is the want-th largest lands on
++         * the reference, so want texels pass, the share level 0 has. */
++        want = (size_t)((float)dn * c0 + 0.5f);
++        s = 1.0f;
++        if (want > 0) {
++            memset(hist, 0, BINS * sizeof(uint32_t));
++            for (k = 0; k < dn; k++)
++                hist[(uint32_t)(next[k] * (float)(BINS - 1) + 0.5f)]++;
++            for (b = BINS - 1, sum = 0; b > 0; b--) {
++                sum += hist[b];
++                if (sum >= want)
++                    break;
++            }
++            /* Box alpha comes in steps (a 2x2 of a 1-bit cut-out has five
++             * values), so the bin may hold many texels: all of it passes
++             * (b's lower edge) or none (its upper edge), whichever lands
++             * nearer the share wanted. Bin 0 is alpha 0, which no scale
++             * makes pass. */
++            if (b < BINS - 1 && want - (sum - hist[b]) < sum - want)
++                t = ((float)b + 0.5f) / (float)(BINS - 1);
++            else
++                t = ((float)(b ? b : 1) - 0.5f) / (float)(BINS - 1);
++            s = ((cut & 0x100u) ? ref - 0.5f + 0.01f : ref + 0.5f + 0.01f) / (255.0f * t);
++            if (s > 64.0f)
++                s = 64.0f;
++            /* A low reference (under 16) is a "not transparent" test, which
++             * the box filter can only pass more texels of: scaled down to
++             * land on it, the level keeps its share against the texel's
++             * alpha, but the test compares the combiners' output, and with
++             * so low a reference that is likelier the texel's alpha times a
++             * constant than the alpha itself. Double-S.T.E.A.L 2's tree
++             * canopies pass "alpha >= 2" with their texture's alpha x 4/255
++             * (a 50% cut on the texel): every level below the first failed
++             * and the canopies were gone past a few metres. Such a level
++             * keeps the box filter's alpha, as the title's own levels do. */
++            if (s < 1.0f && ref < 16.0f)
++                s = 1.0f;
++        }
++        for (k = 0; k < dn; k++) {
++            float a = next[k], ao = a * s, r, g, bl;
++            uint32_t ai;
++            if (ao > 1.0f)
++                ao = 1.0f;
++            ai = (uint32_t)(ao * 255.0f + 0.5f);
++            if (a > 0.0f) {
++                r = ncol[3 * k + 0] / a;
++                g = ncol[3 * k + 1] / a;
++                bl = ncol[3 * k + 2] / a;
++            } else {            /* no visible texel under it: its own colour */
++                uint32_t o = dst[k];
++                r = (float)((o >> 16) & 0xFFu);
++                g = (float)((o >> 8) & 0xFFu);
++                bl = (float)(o & 0xFFu);
++            }
++            r = r > 255.0f ? 255.0f : r;
++            g = g > 255.0f ? 255.0f : g;
++            bl = bl > 255.0f ? 255.0f : bl;
++            dst[k] = ai << 24 | (uint32_t)(r + 0.5f) << 16 | (uint32_t)(g + 0.5f) << 8
++                   | (uint32_t)(bl + 0.5f);
++        }
++        sw = cur; cur = next; next = sw;
++        sw = col; col = ncol; ncol = sw;
++        cw = dw;
++        ch = dh;
++    }
++    free(cur < next ? cur : next);
++    free(hist);
++    return 1;
++}
+diff --git a/src/kernel/texscale/nv2a_texmip.h b/src/kernel/texscale/nv2a_texmip.h
+new file mode 100644
+index 0000000..bce4b6a
+--- /dev/null
++++ b/src/kernel/texscale/nv2a_texmip.h
+@@ -0,0 +1,44 @@
++/**
++ * nv2a_texmip.h - the lower levels of an alpha-tested texture, made again.
++ *
++ * From AntBox (github.com/AntAir267/antbox, af4381c, MIT; see LICENSE.txt).
++ *
++ * Trees, bushes, fences and wires are cut-outs: a texture whose alpha says
++ * where the leaves are, drawn with the alpha test on. Its mip levels average
++ * the alpha, and an average of leaves and gaps falls below the test's
++ * reference: the smaller the level, the fewer texels pass, until a fence seen
++ * from afar is a few wires or nothing.
++ *
++ * nv2a_texmip_cutout() makes levels 1.. of such a texture from its level 0,
++ * with Castano's coverage-preserving alpha ("Computing Alpha Mipmaps"): each
++ * level's box-filtered alpha is scaled so that as many of its texels pass the
++ * draw's alpha test as do on level 0. Colour is averaged by alpha. Level 0 is
++ * never changed.
++ */
++#ifndef NV2A_TEXMIP_H
++#define NV2A_TEXMIP_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The reference of a draw's alpha test as nv2a_texmip_cutout() takes it,
++ * 1 + ref (bit 8: the test is >=, not >), or 0 when the draw's test is not a
++ * cut-out one (off, a function other than > and >= (GL 0x204, 0x206), or a
++ * reference of 0 or 255). */
++uint32_t nv2a_texmip_cut_ref(int atest_enable, uint32_t gl_func, uint32_t ref);
++
++/* texels: every level, A8R8G8B8, level 0 first, straight alpha. Levels 1..
++ * are made again from level 0 for cut. Returns 1 if they were, 0 if the
++ * texture was left as it was (one level, cut 0, every texel of level 0
++ * passing or none, larger than 4096 x 4096, or no memory). */
++int nv2a_texmip_cutout(uint32_t *texels, uint32_t w, uint32_t h, uint32_t levels,
++                       uint32_t cut);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/kernel/texscale/nv2a_texscale.c b/src/kernel/texscale/nv2a_texscale.c
+new file mode 100644
+index 0000000..216f505
+--- /dev/null
++++ b/src/kernel/texscale/nv2a_texscale.c
+@@ -0,0 +1,619 @@
++/**
++ * nv2a_texscale.c - a title's 2D art made larger before it is uploaded.
++ * See nv2a_texscale.h.
++ *
++ * The Super-xBR scaler here is written from Hyllian's published algorithm,
++ * the three passes of his Super-xBR shaders (super-xbr-pass0/1/2, the
++ * default "normal" mode, anti-ringing on), under their licence:
++ *
++ *   Super-xBR
++ *   Copyright (c) 2015 Hyllian - sergiogdb@gmail.com
++ *
++ *   Permission is hereby granted, free of charge, to any person obtaining a
++ *   copy of this software and associated documentation files (the
++ *   "Software"), to deal in the Software without restriction, including
++ *   without limitation the rights to use, copy, modify, merge, publish,
++ *   distribute, sublicense, and/or sell copies of the Software, and to
++ *   permit persons to whom the Software is furnished to do so, subject to
++ *   the following conditions:
++ *
++ *   The above copyright notice and this permission notice shall be included
++ *   in all copies or substantial portions of the Software.
++ *
++ *   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++ *   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ *   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ *   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ *   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ *   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ *   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ *
++ * What is ours: the work on premultiplied colour with alpha as a fourth
++ * channel and part of the edge measure, the edge margin, the 4x by two 2x
++ * steps, the bicubic, and everything else in the file.
++ *
++ * The same texels give the same bytes on every machine: single-precision
++ * arithmetic without contraction (no fused multiply-add: the pragma below and
++ * -ffp-contract=off on this file), no library function but floorf and
++ * fabsf. The disk cache's files and the test's checksums rely on it.
++ */
++#if defined(__clang__)
++#pragma STDC FP_CONTRACT OFF
++#endif
++#include "nv2a_texscale.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ── float pictures ──────────────────────────────────────────────────── */
++
++/* Five floats a texel: premultiplied R G B, A, and the edge measure. */
++#define CH 5
++typedef struct {
++    int    w, h;
++    float *p;
++} Pic;
++
++static int pic_new(Pic *o, int w, int h)
++{
++    o->w = w;
++    o->h = h;
++    o->p = (float *)malloc((size_t)w * h * CH * sizeof(float));
++    return o->p != NULL;
++}
++
++/* Past an edge: the edge texel. */
++static inline const float *px(const Pic *s, int x, int y)
++{
++    if (x < 0) x = 0; else if (x >= s->w) x = s->w - 1;
++    if (y < 0) y = 0; else if (y >= s->h) y = s->h - 1;
++    return s->p + ((size_t)y * s->w + x) * CH;
++}
++
++/* The edge measure: luminance of the premultiplied colour (Rec. 709, as the
++ * shaders) plus half the alpha, so an outline shows as an edge whatever its
++ * colour, and an opaque picture is measured by its luminance alone. */
++static inline void measure(float *t)
++{
++    t[4] = 0.2126f * t[0] + 0.7152f * t[1] + 0.0722f * t[2] + 0.5f * t[3];
++}
++
++static int pic_from_argb(Pic *o, const uint32_t *src, int w, int h)
++{
++    size_t i, n = (size_t)w * h;
++    if (!pic_new(o, w, h))
++        return 0;
++    for (i = 0; i < n; i++) {
++        uint32_t c = src[i];
++        float a = (float)(c >> 24) * (1.0f / 255.0f);
++        float *t = o->p + i * CH;
++        t[0] = (float)((c >> 16) & 0xFFu) * (1.0f / 255.0f) * a;
++        t[1] = (float)((c >> 8) & 0xFFu) * (1.0f / 255.0f) * a;
++        t[2] = (float)(c & 0xFFu) * (1.0f / 255.0f) * a;
++        t[3] = a;
++        measure(t);
++    }
++    return 1;
++}
++
++static inline uint32_t to8(float v)
++{
++    int i = (int)(v * 255.0f + 0.5f);
++    return (uint32_t)(i < 0 ? 0 : i > 255 ? 255 : i);
++}
++
++/* Back to straight alpha. A texel with no alpha gets colour 0 here and its
++ * colour from its neighbours in bleed(). */
++static void pic_to_argb(const Pic *s, uint32_t *dst)
++{
++    size_t i, n = (size_t)s->w * s->h;
++    for (i = 0; i < n; i++) {
++        const float *t = s->p + i * CH;
++        uint32_t a = to8(t[3]);
++        if (!a) {
++            dst[i] = 0;
++        } else {
++            float inv = 1.0f / (t[3] < 1.0f / 255.0f ? 1.0f / 255.0f : t[3]);
++            dst[i] = a << 24 | to8(t[0] * inv) << 16 | to8(t[1] * inv) << 8 | to8(t[2] * inv);
++        }
++    }
++}
++
++/* Fully transparent texels next to visible ones take the mean colour of the
++ * visible ones (alpha stays 0); the others keep the colour the source had at
++ * that place. A bilinear sample across an outline then mixes the outline's
++ * own colour with itself. */
++static void bleed(uint32_t *dst, int w, int h, const uint32_t *src, int sw, int sh,
++                  unsigned factor)
++{
++    int x, y;
++    (void)sh;
++    for (y = 0; y < h; y++) {
++        for (x = 0; x < w; x++) {
++            uint32_t *o = &dst[(size_t)y * w + x];
++            unsigned r = 0, g = 0, b = 0, n = 0;
++            int dx, dy;
++            if (*o >> 24)
++                continue;
++            for (dy = -1; dy <= 1; dy++) {
++                for (dx = -1; dx <= 1; dx++) {
++                    int xx = x + dx, yy = y + dy;
++                    uint32_t c;
++                    if (xx < 0 || yy < 0 || xx >= w || yy >= h)
++                        continue;
++                    c = dst[(size_t)yy * w + xx];
++                    if (!(c >> 24))
++                        continue;
++                    r += (c >> 16) & 0xFFu;
++                    g += (c >> 8) & 0xFFu;
++                    b += c & 0xFFu;
++                    n++;
++                }
++            }
++            if (n)
++                *o = ((r + n / 2) / n) << 16 | ((g + n / 2) / n) << 8 | ((b + n / 2) / n);
++            else
++                *o = src[(size_t)(y / (int)factor) * sw + x / (int)factor] & 0x00FFFFFFu;
++        }
++    }
++}
++
++/* ── rows on a few threads ───────────────────────────────────────────── */
++
++/* A pass computes each texel from texels no pass is writing, so its rows can
++ * be done in any order and on any thread with the same result. Up to
++ * PAR_THREADS threads for a pass of some size (one of them the caller's);
++ * a toolchain without pthreads, or a thread that does not start, does the
++ * rows on the caller's. */
++typedef void (*row_fn)(void *ctx, int y0, int y1);
++
++#if !defined(_MSC_VER)
++#include <pthread.h>
++#define PAR_THREADS 4
++#define PAR_MIN_TEXELS (64 * 1024)
++
++typedef struct {
++    row_fn fn;
++    void  *ctx;
++    int    y0, y1;
++} ParJob;
++
++static void *par_main(void *arg)
++{
++    ParJob *j = (ParJob *)arg;
++    j->fn(j->ctx, j->y0, j->y1);
++    return NULL;
++}
++
++static void par_rows(row_fn fn, void *ctx, int rows, int width)
++{
++    pthread_t th[PAR_THREADS];
++    ParJob job[PAR_THREADS];
++    int started[PAR_THREADS] = { 0 }, n = PAR_THREADS, i;
++
++    if ((long)rows * width < PAR_MIN_TEXELS || rows < n * 4) {
++        fn(ctx, 0, rows);
++        return;
++    }
++    for (i = 0; i < n; i++) {
++        job[i].fn = fn;
++        job[i].ctx = ctx;
++        job[i].y0 = (int)((long)rows * i / n);
++        job[i].y1 = (int)((long)rows * (i + 1) / n);
++    }
++    for (i = 1; i < n; i++)
++        started[i] = pthread_create(&th[i], NULL, par_main, &job[i]) == 0;
++    fn(ctx, job[0].y0, job[0].y1);
++    for (i = 1; i < n; i++) {
++        if (started[i])
++            pthread_join(th[i], NULL);
++        else
++            fn(ctx, job[i].y0, job[i].y1);
++    }
++}
++#else
++static void par_rows(row_fn fn, void *ctx, int rows, int width)
++{
++    (void)width;
++    fn(ctx, 0, rows);
++}
++#endif
++
++/* ── Super-xBR ───────────────────────────────────────────────────────── */
++
++typedef struct {
++    float wp[6];
++    float w1, w2;       /* the two-tap filters' weights */
++} XbrPass;
++
++/* XBR_WEIGHT 1.0. Pass 0 and pass 2 share the filter weights; pass 1 swaps
++ * them. */
++#define XW_A (1.29633f / 10.0f)
++#define XW_B (1.75068f / 10.0f)
++static const XbrPass k_pass0 = { { 2.0f, 1.0f, -1.0f, 4.0f, -1.0f, 1.0f }, XW_A, XW_B / 2.0f };
++static const XbrPass k_pass1 = { { 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, XW_B, XW_A / 2.0f };
++static const XbrPass k_pass2 = { { 1.0f, 0.0f, 2.0f, 3.0f, -2.0f, 1.0f }, XW_A, XW_B / 2.0f };
++#define XBR_EDGE_STR 0.6f
++
++static inline float df(float a, float b)
++{
++    return fabsf(a - b);
++}
++
++static inline float d_wd(const float *wp, float b0, float b1, float c0, float c1,
++                         float c2, float d0, float d1, float d2, float d3, float e1,
++                         float e2, float e3, float f2, float f3)
++{
++    return wp[0] * (df(c1, c2) + df(c1, c0) + df(e2, e1) + df(e2, e3))
++         + wp[1] * (df(d2, d3) + df(d0, d1)) + wp[2] * (df(d1, d3) + df(d0, d2))
++         + wp[3] * df(d1, d2) + wp[4] * (df(c0, c2) + df(e1, e3))
++         + wp[5] * (df(b0, b1) + df(f2, f3));
++}
++
++static inline float hv_wd(const float *wp, float i1, float i2, float i3, float i4,
++                          float e1, float e2, float e3, float e4)
++{
++    return wp[3] * (df(i1, i2) + df(i3, i4))
++         + wp[0] * (df(i1, e1) + df(i2, e2) + df(i3, e3) + df(i4, e4))
++         + wp[2] * (df(i1, e2) + df(i3, e4) + df(e1, i2) + df(e3, i4));
++}
++
++/* The sixteen samples, named as the shaders name them:
++ *
++ *     P0 B  C  P1
++ *     D  E  F  F4
++ *     G  H  I  I4
++ *     P2 H5 I5 P3
++ *
++ * and the texel between E, F, H and I that they give. */
++enum { P0, B_, C_, P1, D_, E_, F_, F4, G_, H_, I_, I4, P2, H5, I5, P3 };
++
++static void xbr_kernel(const XbrPass *k, const float *const s[16], float *out)
++{
++    /* Sixteen equal texels give that texel (every weight set sums to 1, and
++     * the clamp holds it): the empty parts of a sheet cost a compare each. */
++    {
++        int i = 1;
++        while (i < 16 && !memcmp(s[i], s[0], 4 * sizeof(float)))
++            i++;
++        if (i == 16) {
++            memcpy(out, s[0], CH * sizeof(float));
++            return;
++        }
++    }
++#define M(i) (s[i][4])
++    float d_edge = d_wd(k->wp, M(D_), M(B_), M(G_), M(E_), M(C_), M(P2), M(H_), M(F_),
++                        M(P1), M(H5), M(I_), M(F4), M(I5), M(I4))
++                 - d_wd(k->wp, M(C_), M(F4), M(B_), M(F_), M(I4), M(P0), M(E_), M(I_),
++                        M(P3), M(D_), M(H_), M(I5), M(G_), M(H5));
++    float hv_edge = hv_wd(k->wp, M(F_), M(I_), M(E_), M(H_), M(C_), M(I5), M(B_), M(H5))
++                  - hv_wd(k->wp, M(E_), M(F_), M(H_), M(I_), M(D_), M(F4), M(G_), M(I4));
++#undef M
++    /* smoothstep(0, XBR_EDGE_STR, |d_edge|) */
++    float t = fabsf(d_edge) / (XBR_EDGE_STR + 0.000001f);
++    float strength, w1a = -k->w1, w1b = k->w1 + 0.5f, w2a = -k->w2, w2b = k->w2 + 0.25f;
++    int c;
++
++    if (t > 1.0f)
++        t = 1.0f;
++    strength = t * t * (3.0f - 2.0f * t);
++    for (c = 0; c < 4; c++) {
++        float diag = d_edge >= 0.0f
++            ? w1a * (s[P0][c] + s[P3][c]) + w1b * (s[E_][c] + s[I_][c])
++            : w1a * (s[P2][c] + s[P1][c]) + w1b * (s[H_][c] + s[F_][c]);
++        float hv = hv_edge >= 0.0f
++            ? w2a * (s[C_][c] + s[B_][c] + s[I5][c] + s[H5][c])
++              + w2b * (s[F_][c] + s[E_][c] + s[I_][c] + s[H_][c])
++            : w2a * (s[D_][c] + s[G_][c] + s[F4][c] + s[I4][c])
++              + w2b * (s[E_][c] + s[H_][c] + s[F_][c] + s[I_][c]);
++        float v = diag + (hv - diag) * (1.0f - strength);
++        /* Anti-ringing (XBR_ANTI_RINGING 1): within the four nearest. */
++        float lo = s[E_][c], hi = s[E_][c];
++        if (s[F_][c] < lo) lo = s[F_][c];
++        if (s[F_][c] > hi) hi = s[F_][c];
++        if (s[H_][c] < lo) lo = s[H_][c];
++        if (s[H_][c] > hi) hi = s[H_][c];
++        if (s[I_][c] < lo) lo = s[I_][c];
++        if (s[I_][c] > hi) hi = s[I_][c];
++        out[c] = v < lo ? lo : v > hi ? hi : v;
++    }
++    measure(out);
++}
++
++/* One 2x step: src (w x h) to dst (2w x 2h), allocated here.
++ *
++ * Pass 0 puts the source at the even places of a 2w x 2h grid and fills the
++ * odd-odd ones from the 4x4 source texels around each. Pass 1 fills the two
++ * remaining kinds from the diamond of texels around each. That picture has
++ * the source texel x at 2x, a quarter of a source texel off the place a
++ * texture coordinate expects; pass 2 takes the value between each four
++ * texels, which moves it back, so the result lies exactly over the source.
++ *
++ * The edge: the source is first given a margin of XBR_PAD texels that repeat
++ * its edge texels, the passes run over all of it, and the margin is cut off.
++ * What a pass reads past the padded grid (clamped, in pass 1 onto a place of
++ * the other kind) reaches five texels of the doubled grid at most, inside the
++ * 2 * XBR_PAD that are cut. */
++#define XBR_PAD 4
++
++typedef struct {
++    const Pic *in;      /* pass 0: the padded source */
++    Pic       *g;       /* the doubled grid */
++    Pic       *out;     /* pass 2's result */
++} XbrCtx;
++
++static void xbr_rows0(void *ctx, int y0, int y1)
++{
++    static const signed char o[16][2] = {
++        { -1, -1 }, { 0, -1 }, { 1, -1 }, { 2, -1 },
++        { -1, 0 },  { 0, 0 },  { 1, 0 },  { 2, 0 },
++        { -1, 1 },  { 0, 1 },  { 1, 1 },  { 2, 1 },
++        { -1, 2 },  { 0, 2 },  { 1, 2 },  { 2, 2 }
++    };
++    const XbrCtx *c = (const XbrCtx *)ctx;
++    const float *s[16];
++    int W = c->g->w, x, y, i;
++
++    for (y = y0; y < y1; y++) {
++        for (x = 0; x < c->in->w; x++) {
++            memcpy(c->g->p + ((size_t)(2 * y) * W + 2 * x) * CH, px(c->in, x, y),
++                   CH * sizeof(float));
++            for (i = 0; i < 16; i++)
++                s[i] = px(c->in, x + o[i][0], y + o[i][1]);
++            xbr_kernel(&k_pass0, s, c->g->p + ((size_t)(2 * y + 1) * W + 2 * x + 1) * CH);
++        }
++    }
++}
++
++static void xbr_rows1(void *ctx, int y0, int y1)
++{
++    const XbrCtx *c = (const XbrCtx *)ctx;
++    const Pic *g = c->g;
++    const float *s[16];
++    int W = g->w, x, y;
++
++    for (y = y0; y < y1; y++) {
++        for (x = (y & 1) ^ 1; x < W; x += 2) {
++            /* g1 along x for an odd column, along y for an odd row. */
++            int ax = x & 1, ay = !ax, bx = ay, by = ax;
++#define AT(a, b) px(g, x + (a) * ax + (b) * bx, y + (a) * ay + (b) * by)
++            s[P0] = AT(-3, 0);  s[P1] = AT(0, -3);  s[P2] = AT(0, 3);   s[P3] = AT(3, 0);
++            s[B_] = AT(-2, -1); s[C_] = AT(-1, -2); s[D_] = AT(-2, 1);  s[E_] = AT(-1, 0);
++            s[F_] = AT(0, -1);  s[G_] = AT(-1, 2);  s[H_] = AT(0, 1);   s[I_] = AT(1, 0);
++            s[F4] = AT(1, -2);  s[I4] = AT(2, -1);  s[H5] = AT(1, 2);   s[I5] = AT(2, 1);
++#undef AT
++            xbr_kernel(&k_pass1, s, g->p + ((size_t)y * W + x) * CH);
++        }
++    }
++}
++
++static void xbr_rows2(void *ctx, int y0, int y1)
++{
++    static const signed char o[16][2] = {
++        { -2, -2 }, { -1, -2 }, { 0, -2 }, { 1, -2 },
++        { -2, -1 }, { -1, -1 }, { 0, -1 }, { 1, -1 },
++        { -2, 0 },  { -1, 0 },  { 0, 0 },  { 1, 0 },
++        { -2, 1 },  { -1, 1 },  { 0, 1 },  { 1, 1 }
++    };
++    const XbrCtx *c = (const XbrCtx *)ctx;
++    const float *s[16];
++    int W = c->g->w, x, y, i;
++
++    for (y = y0; y < y1; y++) {
++        for (x = 0; x < W; x++) {
++            for (i = 0; i < 16; i++)
++                s[i] = px(c->g, x + o[i][0], y + o[i][1]);
++            xbr_kernel(&k_pass2, s, c->out->p + ((size_t)y * W + x) * CH);
++        }
++    }
++}
++
++static int xbr_2x(const Pic *src, Pic *dst)
++{
++    Pic in, g, out;
++    XbrCtx c;
++    int w = src->w + 2 * XBR_PAD, h = src->h + 2 * XBR_PAD;
++    int W = w * 2, H = h * 2, x, y;
++
++    if (!pic_new(&in, w, h))
++        return 0;
++    for (y = 0; y < h; y++)
++        for (x = 0; x < w; x++)
++            memcpy(in.p + ((size_t)y * w + x) * CH, px(src, x - XBR_PAD, y - XBR_PAD),
++                   CH * sizeof(float));
++    g.w = W;
++    g.h = H;
++    g.p = (float *)calloc((size_t)W * H * CH, sizeof(float));
++    if (!g.p || !pic_new(&out, W, H)) {
++        free(in.p);
++        free(g.p);
++        return 0;
++    }
++    c.in = &in;
++    c.g = &g;
++    c.out = &out;
++    /* Pass 0 writes the even-even and odd-odd places from the source alone;
++     * pass 1 reads those and writes the others; pass 2 reads the grid and
++     * writes another picture. */
++    par_rows(xbr_rows0, &c, h, w);
++    free(in.p);
++    par_rows(xbr_rows1, &c, H, W / 2);
++    par_rows(xbr_rows2, &c, H, W);
++    free(g.p);
++    if (!pic_new(dst, src->w * 2, src->h * 2)) {
++        free(out.p);
++        return 0;
++    }
++    for (y = 0; y < dst->h; y++)
++        memcpy(dst->p + (size_t)y * dst->w * CH,
++               out.p + ((size_t)(y + 2 * XBR_PAD) * W + 2 * XBR_PAD) * CH,
++               (size_t)dst->w * CH * sizeof(float));
++    free(out.p);
++    return 1;
++}
++
++/* ── bicubic (Catmull-Rom), for comparison ───────────────────────────── */
++
++static void cr_weights(float t, float w[4])
++{
++    float t2 = t * t, t3 = t2 * t;
++    w[0] = -0.5f * t3 + t2 - 0.5f * t;
++    w[1] = 1.5f * t3 - 2.5f * t2 + 1.0f;
++    w[2] = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
++    w[3] = 0.5f * t3 - 0.5f * t2;
++}
++
++static int bicubic(const Pic *src, Pic *dst, int f)
++{
++    int W = src->w * f, H = src->h * f, x, y, i, j, c;
++
++    if (!pic_new(dst, W, H))
++        return 0;
++    for (y = 0; y < H; y++) {
++        float fy = ((float)y + 0.5f) / (float)f - 0.5f, wy[4];
++        int iy = (int)floorf(fy);
++        cr_weights(fy - (float)iy, wy);
++        for (x = 0; x < W; x++) {
++            float fx = ((float)x + 0.5f) / (float)f - 0.5f, wx[4];
++            int ix = (int)floorf(fx);
++            float *o = dst->p + ((size_t)y * W + x) * CH;
++            float acc[4] = { 0, 0, 0, 0 }, lo[4], hi[4];
++            cr_weights(fx - (float)ix, wx);
++            for (j = 0; j < 4; j++) {
++                for (i = 0; i < 4; i++) {
++                    const float *t = px(src, ix - 1 + i, iy - 1 + j);
++                    float wgt = wx[i] * wy[j];
++                    for (c = 0; c < 4; c++) {
++                        acc[c] += t[c] * wgt;
++                        /* the four nearest bound the result (no ringing) */
++                        if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
++                            if ((i == 1 && j == 1) || t[c] < lo[c]) lo[c] = t[c];
++                            if ((i == 1 && j == 1) || t[c] > hi[c]) hi[c] = t[c];
++                        }
++                    }
++                }
++            }
++            for (c = 0; c < 4; c++)
++                o[c] = acc[c] < lo[c] ? lo[c] : acc[c] > hi[c] ? hi[c] : acc[c];
++            measure(o);
++        }
++    }
++    return 1;
++}
++
++/* ── the entry ───────────────────────────────────────────────────────── */
++
++static const char *const k_algo_names[NV2A_TEXSCALE_ALGOS] = { "super-xbr", "bicubic" };
++
++const char *nv2a_texscale_algo_name(enum nv2a_texscale_algo algo)
++{
++    return (unsigned)algo < NV2A_TEXSCALE_ALGOS ? k_algo_names[algo] : k_algo_names[0];
++}
++
++enum nv2a_texscale_algo nv2a_texscale_algo_named(const char *name)
++{
++    int i;
++    for (i = 0; name && i < NV2A_TEXSCALE_ALGOS; i++)
++        if (!strcmp(name, k_algo_names[i]))
++            return (enum nv2a_texscale_algo)i;
++    return NV2A_TEXSCALE_SUPERXBR;
++}
++
++int nv2a_texscale(const uint32_t *src, uint32_t w, uint32_t h, unsigned factor,
++                  enum nv2a_texscale_algo algo, uint32_t *dst)
++{
++    Pic a, b, c;
++
++    if (!src || !dst || !w || !h || (factor != 2 && factor != 4) || w > 8192 || h > 8192
++            || (unsigned)algo >= NV2A_TEXSCALE_ALGOS)
++        return 0;
++    if (!pic_from_argb(&a, src, (int)w, (int)h))
++        return 0;
++    if (algo == NV2A_TEXSCALE_BICUBIC) {
++        if (!bicubic(&a, &b, (int)factor)) {
++            free(a.p);
++            return 0;
++        }
++    } else {
++        if (!xbr_2x(&a, &b)) {
++            free(a.p);
++            return 0;
++        }
++        if (factor == 4) {
++            if (!xbr_2x(&b, &c)) {
++                free(a.p);
++                free(b.p);
++                return 0;
++            }
++            free(b.p);
++            b = c;
++        }
++    }
++    free(a.p);
++    {
++        /* Premultiplied colour never exceeds its alpha. */
++        size_t i, n = (size_t)b.w * b.h;
++        for (i = 0; i < n; i++) {
++            float *t = b.p + i * CH;
++            int k;
++            if (t[3] < 0.0f) t[3] = 0.0f; else if (t[3] > 1.0f) t[3] = 1.0f;
++            for (k = 0; k < 3; k++) {
++                if (t[k] < 0.0f) t[k] = 0.0f; else if (t[k] > t[3]) t[k] = t[3];
++            }
++        }
++    }
++    pic_to_argb(&b, dst);
++    free(b.p);
++    bleed(dst, (int)(w * factor), (int)(h * factor), src, (int)w, (int)h, factor);
++    return 1;
++}
++
++void nv2a_texscale_mips(uint32_t *texels, uint32_t w, uint32_t h, uint32_t levels)
++{
++    uint32_t *src = texels, l;
++    for (l = 1; l < levels; l++) {
++        uint32_t dw = w > 1 ? w / 2 : 1, dh = h > 1 ? h / 2 : 1, x, y;
++        uint32_t *dst = src + (size_t)w * h;
++        for (y = 0; y < dh; y++) {
++            const uint32_t *r0 = src + (size_t)(h > 1 ? 2 * y : 0) * w;
++            const uint32_t *r1 = src + (size_t)(h > 1 ? 2 * y + 1 : 0) * w;
++            for (x = 0; x < dw; x++) {
++                uint32_t x0 = w > 1 ? 2 * x : 0, x1 = w > 1 ? 2 * x + 1 : 0;
++                uint32_t t[4], a = 0, r = 0, g = 0, b = 0, cr = 0, cg = 0, cb = 0;
++                int i;
++                t[0] = r0[x0]; t[1] = r0[x1]; t[2] = r1[x0]; t[3] = r1[x1];
++                for (i = 0; i < 4; i++) {
++                    uint32_t ta = t[i] >> 24;
++                    a += ta;
++                    r += ((t[i] >> 16) & 0xFFu) * ta;
++                    g += ((t[i] >> 8) & 0xFFu) * ta;
++                    b += (t[i] & 0xFFu) * ta;
++                    cr += (t[i] >> 16) & 0xFFu;
++                    cg += (t[i] >> 8) & 0xFFu;
++                    cb += t[i] & 0xFFu;
++                }
++                if (a)
++                    dst[(size_t)y * dw + x] = ((a + 2) / 4) << 24 | ((r + a / 2) / a) << 16
++                                            | ((g + a / 2) / a) << 8 | ((b + a / 2) / a);
++                else
++                    dst[(size_t)y * dw + x] = ((cr + 2) / 4) << 16 | ((cg + 2) / 4) << 8
++                                            | ((cb + 2) / 4);
++            }
++        }
++        src = dst;
++        w = dw;
++        h = dh;
++    }
++}
++
++int nv2a_texscale_has_alpha(const uint32_t *texels, size_t n)
++{
++    /* A sixteenth, rounded up; reached early in art, never in a picture. */
++    size_t i, need = (n + 15) / 16, seen = 0;
++    for (i = 0; i < n; i++)
++        if ((texels[i] >> 24) != 0xFFu && ++seen >= need)
++            return 1;
++    return 0;
++}
+diff --git a/src/kernel/texscale/nv2a_texscale.h b/src/kernel/texscale/nv2a_texscale.h
+new file mode 100644
+index 0000000..d6a0740
+--- /dev/null
++++ b/src/kernel/texscale/nv2a_texscale.h
+@@ -0,0 +1,55 @@
++/**
++ * nv2a_texscale.h - a title's 2D art made larger before it is uploaded.
++ *
++ * Taken from AntBox (github.com/AntAir267/antbox, af4381c, MIT; see
++ * LICENSE.txt here), cut down to the scalers: the setting, the disk store
++ * and the counters are the back end's own (nv2a_gpu_d3d11.cpp).
++ *
++ * The scalers work on premultiplied colour (a transparent texel's colour has
++ * no say), read past a texture's edge by repeating the edge texel, and give
++ * back straight alpha as the title's blending expects. Fully transparent
++ * output texels take the colour of the visible ones beside them, so the
++ * GPU's bilinear filter does not mix a stray colour into an outline.
++ *
++ * Super-xBR is Hyllian's algorithm (MIT, see the .c file); the bicubic is a
++ * plain Catmull-Rom for comparison.
++ */
++#ifndef NV2A_TEXSCALE_H
++#define NV2A_TEXSCALE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum nv2a_texscale_algo {
++    NV2A_TEXSCALE_SUPERXBR = 0,   /* Hyllian's Super-xBR: follows edges */
++    NV2A_TEXSCALE_BICUBIC  = 1,   /* Catmull-Rom, for comparison */
++    NV2A_TEXSCALE_ALGOS
++};
++const char *nv2a_texscale_algo_name(enum nv2a_texscale_algo algo);
++enum nv2a_texscale_algo nv2a_texscale_algo_named(const char *name);
++
++/* The largest texture scaled (texels of the guest's level 0). */
++#define NV2A_TEXSCALE_MAX_TEXELS (512u * 512u)
++
++/* src: w x h A8R8G8B8, straight alpha, row-major. dst: (w * factor) x
++ * (h * factor), the same layout. factor 2 or 4. Returns 0 (dst untouched) for
++ * another factor, an unknown algorithm, a zero size or no memory. */
++int nv2a_texscale(const uint32_t *src, uint32_t w, uint32_t h, unsigned factor,
++                  enum nv2a_texscale_algo algo, uint32_t *dst);
++
++/* Levels 1..levels-1 of a texture whose level 0 is w x h at texels, each a
++ * 2x2 box of the one above, alpha-weighted. texels holds every level. */
++void nv2a_texscale_mips(uint32_t *texels, uint32_t w, uint32_t h, uint32_t levels);
++
++/* At least one texel in sixteen is not opaque. */
++int nv2a_texscale_has_alpha(const uint32_t *texels, size_t n);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* NV2A_TEXSCALE_H */
 diff --git a/src/kernel/vk/nv2a_gpu_d3d11_impl.cpp b/src/kernel/vk/nv2a_gpu_d3d11_impl.cpp
 new file mode 100644
 index 0000000..30ddbb6
@@ -13881,10 +15169,10 @@ index 0000000..9038f49
 +#endif
 diff --git a/src/kernel/vk/nv2a_gpu_vulkan.cpp b/src/kernel/vk/nv2a_gpu_vulkan.cpp
 new file mode 100644
-index 0000000..137adc2
+index 0000000..96cff86
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_gpu_vulkan.cpp
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +/*
 + * nv2a_gpu_vulkan.cpp - the NV2A GPU back end on Vulkan
 + * (RECOMP_PB_BACKEND=vulkan).
@@ -13918,6 +15206,10 @@ index 0000000..137adc2
 +#include <set>
 +#include <map>
 +#include <unordered_map>
++#include <unordered_set>
++#include <deque>
++#include <memory>
++#include <condition_variable>
 +#include <mutex>
 +#include <atomic>
 +#include <thread>
@@ -13929,6 +15221,8 @@ index 0000000..137adc2
 +#include "../nv2a_gpu_shader.h"
 +#include "../../d3d/d3d8_swizzle.h"
 +#include "nv2a_vk_d3d11.h"
++#include "../texscale/nv2a_texscale.h"
++#include "../texscale/nv2a_texmip.h"
 +
 +namespace vkimpl {
 +#include "../nv2a_gpu_d3d11.cpp"
@@ -19227,10 +20521,10 @@ index 0000000..020418e
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..a3737d7 100644
+index cee70c0..968dd00 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
-@@ -1,659 +1,5537 @@
+@@ -1,659 +1,5601 @@
 -/**
 - * Show the guest framebuffer in a window.
 - *
@@ -20344,7 +21638,9 @@ index cee70c0..a3737d7 100644
 +    int  render_scale;      /* GPU back end target size, x the guest's; read at start */
 +    int  widescreen;        /* the title is told 16:9 and the frame shown 16:9; at start */
 +    int  anisotropy;        /* GPU back end texture filtering floor: 0 (title's), 2-16 */
++    int  ui_scale;          /* GPU back end: the 2D art (HUD, menus, fonts) Super-xBR 2x or 4x, 0 off */
 +    int  sharpen;           /* present-time CAS strength, 0 (off) to 100 */
++    int  brightness;        /* present-time gamma, 50 to 150 (percent; 100 the title's own) */
 +    int  aa;                /* present-time anti-aliasing: AA_OFF, AA_FXAA or AA_SMAA */
 +    int  fsr_sharpness;     /* FSR 1's RCAS, 0 to 100 (default 80) */
 +    char shader[260];       /* [display] shader: fb_shader.h */
@@ -20424,6 +21720,24 @@ index cee70c0..a3737d7 100644
 +        cfg_load_once();
 +    }
 +    return *(volatile int *)&s_cfg.anisotropy;
++}
++
++/* The GPU back end's 2D art upscaling (RECOMP_UI_SCALE or [display]
++ * ui_scale): 0 off, 2 or 4. The textures the title draws its HUD, menus
++ * and fonts with are scaled that much with Super-xBR when first used.
++ * Asked as textures are bound, so the overlay's changes apply while
++ * playing. */
++int xbox_FramebufferWindowUiScale(void)
++{
++    static int window = -1;
++    if (s_cfg_state != 2) {
++        if (window < 0)
++            window = getenv("RECOMP_FB_WINDOW") != NULL;
++        if (!window)
++            return 0;
++        cfg_load_once();
++    }
++    return *(volatile int *)&s_cfg.ui_scale;
 +}
 +
 +static char s_ini[MAX_PATH];
@@ -20640,10 +21954,16 @@ index cee70c0..a3737d7 100644
 +    {
 +        int a = cfg_int("RECOMP_ANISOTROPY", "anisotropy", 0);
 +        c->anisotropy = a >= 16 ? 16 : a >= 8 ? 8 : a >= 4 ? 4 : a >= 2 ? 2 : 0;
++        a = cfg_int("RECOMP_UI_SCALE", "ui_scale", 0);
++        c->ui_scale = a >= 4 ? 4 : a >= 2 ? 2 : 0;
 +    }
 +    c->sharpen = cfg_int("RECOMP_SHARPEN", "sharpen", 0);
 +    if (c->sharpen < 0) c->sharpen = 0;
 +    if (c->sharpen > 100) c->sharpen = 100;
++    c->brightness = cfg_int("RECOMP_BRIGHTNESS", "brightness", 100);
++    if (c->brightness < 50) c->brightness = 50;
++    if (c->brightness > 150) c->brightness = 150;
++    c->brightness = (c->brightness + 5) / 10 * 10;
 +    c->fsr_sharpness = cfg_int("RECOMP_FSR_SHARPNESS", "fsr_sharpness", 80);
 +    if (c->fsr_sharpness < 0) c->fsr_sharpness = 0;
 +    if (c->fsr_sharpness > 100) c->fsr_sharpness = 100;
@@ -20660,8 +21980,8 @@ index cee70c0..a3737d7 100644
 +    c->frame_gen = !_stricmp(buf, "motion") || !strcmp(buf, "2") ? FG_MOTION
 +                    : !_stricmp(buf, "blend") || !strcmp(buf, "1") ? FG_BLEND : FG_OFF;
 +    cfg_str("RECOMP_SHADER", "shader", "off", c->shader, sizeof c->shader);
-+    fprintf(stderr, "  [FBWIN] image: anisotropy %d sharpen %d aa %s frame_gen %s\n",
-+            c->anisotropy, c->sharpen, aa_name(c->aa), frame_gen_name(c->frame_gen));
++    fprintf(stderr, "  [FBWIN] image: anisotropy %d ui_scale %d sharpen %d aa %s frame_gen %s\n",
++            c->anisotropy, c->ui_scale, c->sharpen, aa_name(c->aa), frame_gen_name(c->frame_gen));
 +    /* The back end is chosen by RECOMP_PB_BACKEND, which the title's own
 +     * start-up may have set from this same key; shown and saved here as
 +     * gpu, vulkan or software. Vulkan in a build without it reads as gpu. */
@@ -21428,7 +22748,7 @@ index cee70c0..a3737d7 100644
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_FOCUSPAUSE, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
 +       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO,
-+       OV_PSPADS, OV_VOLUME, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
++       OV_PSPADS, OV_VOLUME, OV_UISCALE, OV_BRIGHT, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
 +#define OV_MAX_ROWS 24
 +
 +enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_ABOUT, PG_COUNT };
@@ -21737,7 +23057,9 @@ index cee70c0..a3737d7 100644
 +        rows[n++] = OV_RENDER;
 +        rows[n++] = OV_FILTER;
 +        rows[n++] = OV_ANISO;
++        rows[n++] = OV_UISCALE;
 +        rows[n++] = OV_SHARPEN;
++        rows[n++] = OV_BRIGHT;
 +        rows[n++] = OV_FXAA;
 +        rows[n++] = OV_SHADER;
 +        rows[n++] = OV_DEFAULTS;
@@ -21827,7 +23149,7 @@ index cee70c0..a3737d7 100644
 +        "Frame generation", "FPS counter", "Rumble", "Stick dead zone", "Pause in background", "Take screenshot",
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Resume",
 +        "Play", "Settings", "Back", "Refresh rate", "Restore defaults", "Shader", "Square stick", "Skip intro movies",
-+        "PlayStation pads", "Master volume"
++        "PlayStation pads", "Master volume", "HUD and menu upscaling", "Brightness"
 +    };
 +    if (s_gpu_pending < 0)
 +        s_gpu_pending = s_cfg.gpu;
@@ -21868,6 +23190,15 @@ index cee70c0..a3737d7 100644
 +            snprintf(value, n, "%dx%s", s_cfg.anisotropy, s_cfg.gpu ? "" : " (GPU renderer only)");
 +        else
 +            snprintf(value, n, "Off (game's own)");
++        break;
++    case OV_UISCALE:
++        if (s_cfg.ui_scale)
++            snprintf(value, n, "%dx%s", s_cfg.ui_scale, s_cfg.gpu ? "" : " (GPU renderer only)");
++        else
++            snprintf(value, n, "Off");
++        break;
++    case OV_BRIGHT:
++        snprintf(value, n, "%d%%", s_cfg.brightness);
 +        break;
 +    case OV_SHARPEN:
 +        if (s_cfg.sharpen) snprintf(value, n, "%d%%", s_cfg.sharpen);
@@ -21945,7 +23276,9 @@ index cee70c0..a3737d7 100644
 +        "Stretches the stick\'s diagonals to the corners, as on the original Xbox pad. For games that run faster on a diagonal.",
 +        "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play.",
 +        "DualShock 4 and DualSense, by USB or Bluetooth. Auto ignores them while an Xbox pad (or Steam Input, DS4Windows) is connected.",
-+        "The volume of everything the game plays: music, effects and movies."
++        "The volume of everything the game plays: music, effects and movies.",
++        "Redraws the game's HUD, menu art and fonts 2x or 4x larger with Super-xBR, so they stay sharp at high render resolutions.",
++        "Brightens or darkens the picture's midtones; black and white stay as they are. 100% is the game's own."
 +    };
 +    if (i == OV_GPU && GPU_HAVE_VULKAN)
 +        return "GPU draws at higher resolutions with Direct3D 11 or Vulkan (newer, falls back to "
@@ -21990,6 +23323,10 @@ index cee70c0..a3737d7 100644
 +                                     s_ini);
 +    snprintf(v, sizeof v, "%d", s_cfg.anisotropy);
 +    ok &= WritePrivateProfileStringA("display", "anisotropy", v, s_ini);
++    snprintf(v, sizeof v, "%d", s_cfg.ui_scale);
++    ok &= WritePrivateProfileStringA("display", "ui_scale", v, s_ini);
++    snprintf(v, sizeof v, "%d", s_cfg.brightness);
++    ok &= WritePrivateProfileStringA("display", "brightness", v, s_ini);
 +    snprintf(v, sizeof v, "%d", s_cfg.sharpen);
 +    ok &= WritePrivateProfileStringA("display", "sharpen", v, s_ini);
 +    ok &= WritePrivateProfileStringA("display", "aa", aa_name(s_cfg.aa), s_ini);
@@ -22135,6 +23472,14 @@ index cee70c0..a3737d7 100644
 +        *(volatile int *)&s_cfg.anisotropy = step ? 1 << step : 0;
 +        break;
 +    }
++    case OV_UISCALE:                        /* Off, 2x, 4x, around */
++        *(volatile int *)&s_cfg.ui_scale = (s_cfg.ui_scale + (dir > 0 ? 2 : 4)) % 6;
++        break;
++    case OV_BRIGHT:                         /* 50% ... 150% in tens */
++        s_cfg.brightness += dir * 10;
++        if (s_cfg.brightness < 50) s_cfg.brightness = 50;
++        if (s_cfg.brightness > 150) s_cfg.brightness = 150;
++        break;
 +    case OV_SHARPEN:                        /* Off, 10% ... 100% */
 +        s_cfg.sharpen = (s_cfg.sharpen / 10 + dir) * 10;
 +        if (s_cfg.sharpen < 0) s_cfg.sharpen = 0;
@@ -22226,7 +23571,9 @@ index cee70c0..a3737d7 100644
 +        *(volatile int *)&s_cfg.render_scale = d.render_scale;
 +        s_cfg.filter = d.filter;
 +        *(volatile int *)&s_cfg.anisotropy = d.anisotropy;
++        *(volatile int *)&s_cfg.ui_scale = d.ui_scale;
 +        s_cfg.sharpen = d.sharpen;
++        s_cfg.brightness = d.brightness;
 +        s_cfg.aa = d.aa;
 +        fb_shader_set(d.shader);
 +        break;
@@ -22799,7 +24146,7 @@ index cee70c0..a3737d7 100644
 +        return "Frame rate";
 +    case OV_GPU: case OV_RENDER:
 +        return "Renderer";
-+    case OV_FILTER: case OV_ANISO: case OV_SHARPEN: case OV_FXAA: case OV_SHADER:
++    case OV_FILTER: case OV_ANISO: case OV_UISCALE: case OV_SHARPEN: case OV_BRIGHT: case OV_FXAA: case OV_SHADER:
 +        return "Image quality";
 +    case OV_RUMBLE: case OV_DEADZONE: case OV_SQUARE: case OV_PSPADS:
 +        return "Controller";
@@ -23515,6 +24862,9 @@ index cee70c0..a3737d7 100644
 +    "}\n"
 +    "Texture2D to : register(t1);\n"
 +    "float4 pso(V i) : SV_Target { return to.Sample(sp, i.uv); }\n"
++    "float4 bright(V i) : SV_Target {\n"
++    "    return float4(pow(saturate(t.Sample(sp, i.uv).rgb), pad.x), 1);\n"
++    "}\n"
 +    FB_POST_HLSL
 +    FB_FG_HLSL;
 +
@@ -23615,7 +24965,7 @@ index cee70c0..a3737d7 100644
 +    int                      ov_w, ov_h;
 +    /* Post-processing: the passes, and two frame-sized targets they
 +     * ping-pong between. */
-+    ID3D11PixelShader       *ps_cas, *ps_fxaa;
++    ID3D11PixelShader       *ps_cas, *ps_fxaa, *ps_bright;
 +    ID3D11Texture2D         *pp_tex[2];
 +    ID3D11RenderTargetView  *pp_rtv[2];
 +    ID3D11ShaderResourceView *pp_srv[2];
@@ -23831,7 +25181,7 @@ index cee70c0..a3737d7 100644
 + * vertex shader and the samplers bound. */
 +static ID3D11ShaderResourceView *d3d_post(ID3D11ShaderResourceView *src, UINT w, UINT h)
 +{
-+    ID3D11PixelShader *pass[2];
++    ID3D11PixelShader *pass[3];
 +    ID3D11ShaderResourceView *none = NULL;
 +    D3D11_VIEWPORT vp;
 +    int n = 0, i;
@@ -23848,6 +25198,8 @@ index cee70c0..a3737d7 100644
 +        pass[n++] = d3d.ps_fxaa;
 +    if (s_cfg.sharpen > 0 && d3d.ps_cas)
 +        pass[n++] = d3d.ps_cas;
++    if (s_cfg.brightness != 100 && d3d.ps_bright)
++        pass[n++] = d3d.ps_bright;      /* a gamma: pad.x, set in d3d_present */
 +    if (!n)
 +        return src;
 +    if (!d3d.pp_tex[0] || d3d.pp_w != w || d3d.pp_h != h) {
@@ -23907,7 +25259,7 @@ index cee70c0..a3737d7 100644
 +    SAFE_RELEASE(d3d.ov_srv); SAFE_RELEASE(d3d.ov_tex);
 +    d3d.ov_w = d3d.ov_h = 0;
 +    d3d_post_free();
-+    SAFE_RELEASE(d3d.ps_cas); SAFE_RELEASE(d3d.ps_fxaa);
++    SAFE_RELEASE(d3d.ps_cas); SAFE_RELEASE(d3d.ps_fxaa); SAFE_RELEASE(d3d.ps_bright);
 +    d3d_smaa_free();
 +    d3d_fsr_free();
 +    for (int k = 0; k < 3; k++)
@@ -24726,6 +26078,11 @@ index cee70c0..a3737d7 100644
 +    if (psb)
 +        ID3D11Device_CreatePixelShader(d3d.dev, ID3D10Blob_GetBufferPointer(psb),
 +                                       ID3D10Blob_GetBufferSize(psb), NULL, &d3d.ps_fxaa);
++    SAFE_RELEASE(psb);
++    psb = d3d_compile("bright", "ps_4_0");
++    if (psb)
++        ID3D11Device_CreatePixelShader(d3d.dev, ID3D10Blob_GetBufferPointer(psb),
++                                       ID3D10Blob_GetBufferSize(psb), NULL, &d3d.ps_bright);
 +    {
 +        D3D11_BLEND_DESC b;
 +        memset(&b, 0, sizeof b);
@@ -24844,7 +26201,8 @@ index cee70c0..a3737d7 100644
 +    c.scale[1] = (float)h / src_h;
 +    c.mode = s_cfg.filter;
 +    c.sharp = (float)s_cfg.sharpen / 100.0f;
-+    c.pad[0] = c.pad[1] = 0;
++    c.pad[0] = 100.0f / (float)(s_cfg.brightness > 0 ? s_cfg.brightness : 100);   /* the bright pass's gamma */
++    c.pad[1] = 0;
 +    ID3D11DeviceContext_UpdateSubresource(d3d.ctx, (ID3D11Resource *)d3d.cb, 0,
 +                                          NULL, &c, 0, 0);
 +
@@ -32730,10 +34088,10 @@ index 0000000..2b86410
 +print(len(out), "lines")
 diff --git a/src/video/pace_stats.c b/src/video/pace_stats.c
 new file mode 100644
-index 0000000..3f93bb0
+index 0000000..367c13b
 --- /dev/null
 +++ b/src/video/pace_stats.c
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,253 @@
 +/*
 + * pace_stats.c - how evenly the game's frames reach the screen.
 + *
@@ -32756,6 +34114,12 @@ index 0000000..3f93bb0
 + *
 + * With frame generation the window presents frames of its own between the
 + * game's, so only the presents' own spacing is reported.
++ *
++ * A hitch, a game frame on screen more than three times the last report's
++ * median and at least 50 ms, gets a line of its own when it happens, with the
++ * time since start, so a player's report can be matched to what they saw:
++ *
++ *   [HITCH] 84.2 s: game frame 2510 stayed 183.4 ms on screen (usual 33.3 ms)
 + */
 +#include <stdint.h>
 +#include <stdio.h>
@@ -32793,6 +34157,9 @@ index 0000000..3f93bb0
 +    unsigned ndur, dropped, gen_presents, presents, replaced;
 +    LARGE_INTEGER t0, freq;
 +    UINT     refresh0;
++    unsigned median;            /* the last report's median, 0.01 ms; 0 before the first */
++    unsigned hitches;           /* this window */
++    LARGE_INTEGER start;        /* the first present seen */
 +    char     summary[64];
 +} s_ps = { -1 };
 +
@@ -32844,10 +34211,14 @@ index 0000000..3f93bb0
 +                secs, s_ps.ndur, s_ps.ndur / secs, med / 100.0, 100.0 * even_n / s_ps.ndur,
 +                longer, sorted[s_ps.ndur / 100] / 100.0, sorted[s_ps.ndur * 99 / 100] / 100.0,
 +                sorted[s_ps.ndur - 1] / 100.0, hz, s_ps.dropped, s_ps.presents, s_ps.replaced);
++        if (s_ps.hitches)
++            fprintf(stderr, "  [PACE] %u hitch%s in this window ([HITCH] lines)\n",
++                    s_ps.hitches, s_ps.hitches == 1 ? "" : "es");
++        s_ps.median = med;
 +        snprintf(s_ps.summary, sizeof s_ps.summary, "%.0f%% even", 100.0 * even_n / s_ps.ndur);
 +    }
 +    fflush(stderr);
-+    s_ps.ndur = s_ps.dropped = s_ps.gen_presents = s_ps.presents = s_ps.replaced = 0;
++    s_ps.ndur = s_ps.dropped = s_ps.gen_presents = s_ps.presents = s_ps.replaced = s_ps.hitches = 0;
 +    s_ps.t0 = now;
 +    s_ps.refresh0 = refresh;
 +}
@@ -32889,13 +34260,22 @@ index 0000000..3f93bb0
 +        }
 +        QueryPerformanceCounter(&now);
 +        if (!s_ps.t0.QuadPart) {
-+            s_ps.t0 = now;
++            s_ps.t0 = s_ps.start = now;
 +            s_ps.refresh0 = st.PresentRefreshCount;
 +        }
 +        if (s_ps.have_last && f != s_ps.last_frame) {
 +            LONGLONG d = st.SyncQPCTime.QuadPart - s_ps.frame_start;
++            unsigned shown = d > 0 ? (unsigned)(d * 100000 / s_ps.freq.QuadPart) : 0;
 +            if (d > 0 && s_ps.ndur < SAMPLES)
-+                s_ps.dur[s_ps.ndur++] = (unsigned)(d * 100000 / s_ps.freq.QuadPart);
++                s_ps.dur[s_ps.ndur++] = shown;
++            if (s_ps.median && shown > 3 * s_ps.median && shown >= 5000) {
++                static unsigned logged;
++                s_ps.hitches++;
++                if (logged++ < 200)
++                    fprintf(stderr, "  [HITCH] %.1f s: game frame %u stayed %.1f ms on screen (usual %.1f ms)\n",
++                            (double)(now.QuadPart - s_ps.start.QuadPart) / (double)s_ps.freq.QuadPart,
++                            s_ps.last_frame, shown / 100.0, s_ps.median / 100.0);
++            }
 +            if (f - s_ps.last_frame > 1 && f - s_ps.last_frame < 1000)
 +                s_ps.dropped += f - s_ps.last_frame - 1;
 +            s_ps.frame_start = st.SyncQPCTime.QuadPart;

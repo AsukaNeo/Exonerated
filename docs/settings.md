@@ -80,11 +80,15 @@ render_scale=1     ; 1 to 8: draw at that many times the Xbox's resolution
                    ; (GPU renderer only; the download starts at 2)
 widescreen=0       ; 1 uses the game's own 16:9 mode (the download starts at 1)
 anisotropy=0       ; 2, 4, 8 or 16 keeps the floor and walls sharp at an angle
+ui_scale=0         ; 2 or 4 redraws the HUD, menu art and fonts that much larger
+                   ; with Super-xBR, so they stay sharp at a high render_scale
 sharpen=0          ; 1 to 100, AMD FidelityFX CAS sharpening; 0 is off
+brightness=100     ; 50 to 150 (percent): darker or brighter midtones
 aa=off             ; fxaa or smaa smooths jagged edges (SMAA keeps them sharper;
                    ; older ini files' fxaa=1 still means FXAA)
 fsr_sharpness=80   ; 0 to 100: how much FSR 1 sharpens (filter=fsr only)
-shader=off         ; off, or a preset from the shaders folder, e.g. crt-lottes
+shader=off         ; off, or a preset from the shaders folder, e.g. crt-lottes,
+                   ; crt-hyllian-3d, scanlines, adaptive-sharpen or nvidia-nis
 frame_gen=off      ; blend or motion: fills a high refresh rate display with
                    ; in-between frames (see below)
 
