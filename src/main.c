@@ -149,8 +149,9 @@ static void dr_default_env(void)
         if (!getenv(defaults[i][0]))
             _putenv_s(defaults[i][0], defaults[i][1]);
 
-    /* The renderer: the GPU back end (Direct3D 11, or Vulkan with
-     * [display] renderer=vulkan) unless [display] renderer=software.
+    /* The renderer: the GPU back end, Vulkan unless [display] renderer=gpu
+     * picks Direct3D 11 (the back end falls back to Direct3D 11 itself if
+     * Vulkan won't start), or the CPU with renderer=software.
      * Settled here, before anything asks, because the back end is chosen
      * once. The ini is the one the window reads (fb_present.c): RECOMP_INI,
      * then the working directory, then beside the exe. DR_PB_BACKEND_SET
@@ -178,9 +179,10 @@ static void dr_default_env(void)
                 strncat(ini, "\\exonerated.ini", sizeof ini - strlen(ini) - 1);
             }
         }
-        GetPrivateProfileStringA("display", "renderer", "gpu", val, sizeof val, ini);
+        GetPrivateProfileStringA("display", "renderer", "vulkan", val, sizeof val, ini);
         _putenv_s("RECOMP_PB_BACKEND", !_stricmp(val, "software") ? "cpu"
-                                       : !_stricmp(val, "vulkan") ? "vulkan" : "d3d11");
+                                       : !_stricmp(val, "gpu") || !_stricmp(val, "d3d11")
+                                       ? "d3d11" : "vulkan");
         _putenv_s("DR_PB_BACKEND_SET", "1");
     }
 }

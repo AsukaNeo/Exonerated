@@ -62,7 +62,7 @@ shows what was actually used.
 
 ```ini
 [display]
-renderer=gpu       ; gpu (Direct3D 11, the default), vulkan or software
+renderer=vulkan    ; vulkan (the default), gpu (Direct3D 11) or software
 vsync=1            ; 0 turns vsync off
 filter=sharp       ; sharp, bilinear, nearest or fsr (AMD FSR 1), for scaling
                    ; up to the window

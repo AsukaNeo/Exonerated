@@ -177,7 +177,7 @@ explaining what it does, and the mouse works too.
   <img src="docs/images/settings-graphics.png" alt="The settings menu, Graphics tab" width="820">
 </p>
 
-- **Renderer**: Direct3D 11 or Vulkan on the GPU, or the console's way on the CPU.
+- **Renderer**: Vulkan (the default) or Direct3D 11 on the GPU, or the console's way on the CPU.
 - **Render resolution**: up to 4x the Xbox's (2560x1920), changed while you
   play.
 - **Anisotropic filtering** up to 16x, **Sharpening** (AMD FidelityFX CAS) and

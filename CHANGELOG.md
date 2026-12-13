@@ -5,10 +5,12 @@ page has the zips.
 
 ## Unreleased
 
-- **A Vulkan renderer to try.** Settings > Graphics > Renderer now offers
-  GPU (Vulkan) beside GPU (Direct3D 11), which is still the default and
-  what it falls back to (`renderer=vulkan` in the ini). Both hold full speed in a
-  match. `build.bat` downloads what it needs, so the Vulkan SDK isn't
+- **Vulkan is the new default renderer.** It needs a little less of the
+  CPU and GPU than Direct3D 11, which helps on lower-spec PCs, and it's the
+  way towards Linux. Direct3D 11 is still under Settings > Graphics >
+  Renderer (`renderer=gpu` in the ini), and the game falls back to it if
+  Vulkan won't start. An ini that already says `renderer=gpu` keeps
+  Direct3D 11. `build.bat` downloads what it needs, so the Vulkan SDK isn't
   required.
 - **SMAA and FSR 1.** Anti-aliasing (Settings > Graphics) now offers SMAA
   beside FXAA: it smooths jagged edges while keeping them sharper. The
