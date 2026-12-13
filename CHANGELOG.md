@@ -11,7 +11,7 @@ page has the zips.
   render resolution. It's done in the background, so nothing stutters.
 - **Brightness setting** on the Graphics tab, 50% to 150%.
 - **Seven more shader presets:** crt-hyllian-3d, crt-nobody,
-  crt-beans-fast, newpixie-mini, scanlines, adaptive-sharpen and NVIDIA
+  crt-beans-fast, crt-newpixie-mini, scanlines, adaptive-sharpen and NVIDIA
   NIS. All are permissively licensed.
 - **Renderer fixes for the other ports:** alpha-tested cut-outs (fences,
   foliage) keep their shape in the distance, and bloom passes read a

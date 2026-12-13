@@ -10,7 +10,7 @@ folder. They run in librashader (librashader.dll beside the game).
   crt-hyllian-3d   CRT look tuned for 3D games, MIT (Hyllian)
   crt-nobody       a soft CRT look, MIT (Hyllian)
   crt-beans-fast   CRT look with a shadow mask, MIT (crt-beans)
-  newpixie-mini    CRT glow and scanlines, MIT or public domain (Mattias Gustavsson)
+  crt-newpixie-mini CRT glow and scanlines, MIT or public domain (Mattias Gustavsson)
   scanlines        plain scanlines, public domain (scanlines-sine-abs)
   adaptive-sharpen sharpening that leaves flat areas alone, BSD 2-clause (bacondither)
   nvidia-nis       NVIDIA Image Scaling: upscale and sharpen, MIT (NVIDIA)
