@@ -26,7 +26,7 @@
 </p>
 
 > [!NOTE]
-> Version 1.1. Full matches play from start to finish and Conquest works. A few
+> Version 1.2. Full matches play from start to finish and Conquest works. A few
 > small graphics glitches remain. If you hit something, please
 > [open an issue](https://github.com/AsukaNeo/Exonerated/issues/new/choose).
 

@@ -3,8 +3,16 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
-## Unreleased
+## 1.2.0 (2026-12-13)
 
+- **New menus.** The title screen is a row of buttons under the logo, and
+  the settings are a sidebar of categories (Display, Graphics, Controls,
+  System, About) with a description of the selected setting beside it.
+  Switches and sliders show their state at a glance, and the button
+  prompts follow what you're holding: Xbox, PlayStation or the keyboard.
+  All of AsukaNeo's ports now share this layout. The About tab links the
+  other ports and the Ko-fi page.
+- **Render scale up to 8x** the Xbox resolution, the most the GPU allows.
 - **Sharper HUD and menus at high resolutions.** Settings > Graphics >
   HUD and menu upscaling redraws the game's 2D art 2x or 4x larger with
   Super-xBR (from AntBox), so text and icons no longer look soft at a high
@@ -38,9 +46,6 @@ page has the zips.
 - **Smoother frame generation.** Motion frame generation picks the motion
   for each pixel among its neighbours and searches at quarter-pixel
   steps, so edges stay sharper and the HUD stays still.
-- **A pixel fire** burns along the bottom of the title card and its settings
-  screen. It's light on the CPU, and "Title fire" on the System tab turns it
-  off. Ported from Sprite Fusion's fire effect by Hugo Duprez (MIT).
 - **Toolkit v0.19.0.** The game's code is lifted again with xboxrecomp
   v0.19.0. Among the changes: a quad drawn at the far plane no longer
   streaks, colours are blended with perspective across a triangle, and
