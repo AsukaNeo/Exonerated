@@ -15,10 +15,10 @@ index 6138405..2d81120 100644
  # Provides link-time libraries for statically recompiled Xbox games.
  # Pattern: extract emulator subsystems (xemu) into reusable static libraries.
 diff --git a/NOTICE b/NOTICE
-index a47ab74..702002a 100644
+index a47ab74..1348794 100644
 --- a/NOTICE
 +++ b/NOTICE
-@@ -1,88 +1,248 @@
+@@ -1,88 +1,214 @@
 -xboxrecomp — third-party attribution
 -====================================
 -
@@ -201,40 +201,6 @@ index a47ab74..702002a 100644
 +    src/d3d/nv2a_shader_cpu.h      shared CPU helpers
 +
 +  Nothing from that repository's src/apu/dsp/ (GPL) is included.
-+
-+
-+MIT — Sprite Fusion's fire effect (launcher title fire)
-+-------------------------------------------------------
-+
-+  https://www.spritefusion.com, fire.ts. "Copyright (c) 2026 Hugo Duprez".
-+
-+    src/video/fb_fire.c   ported to C from fire.ts: the flame tongues,
-+                          licks, embers, smoke and glow, their colour
-+                          ramps and motion. Local changes are listed at
-+                          the top of the file.
-+
-+  MIT License
-+
-+  Copyright (c) 2026 Hugo Duprez
-+
-+  Permission is hereby granted, free of charge, to any person obtaining a
-+  copy of this software and associated documentation files (the
-+  "Software"), to deal in the Software without restriction, including
-+  without limitation the rights to use, copy, modify, merge, publish,
-+  distribute, sublicense, and/or sell copies of the Software, and to
-+  permit persons to whom the Software is furnished to do so, subject to
-+  the following conditions:
-+
-+  The above copyright notice and this permission notice shall be included
-+  in all copies or substantial portions of the Software.
-+
-+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-+  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-+  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-+  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-+  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 +
 +
 +MIT — AntBox's Vulkan loader (Vulkan back end)
@@ -18950,10 +18916,10 @@ index 18291d7..f447290 100644
   * and whether it has been configured. */
  uint8_t usb_gamepad_address(int pad);
 diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
-index 3fafbe7..fa5796c 100644
+index 3fafbe7..4d8ddca 100644
 --- a/src/video/CMakeLists.txt
 +++ b/src/video/CMakeLists.txt
-@@ -1,29 +1,36 @@
+@@ -1,29 +1,42 @@
 -# Shared FMV player: Media Foundation decode onto a D3D8 texture.
 -add_library(xbox_video STATIC
 -    video_player.c
@@ -18988,6 +18954,8 @@ index 3fafbe7..fa5796c 100644
 +    video_player.c
 +    video_pump.c
 +    fb_present.c
++    fb_about.c
++    fb_ui.c
 +    pvideo_overlay.c
 +)
 +target_include_directories(xbox_video PUBLIC
@@ -18997,6 +18965,10 @@ index 3fafbe7..fa5796c 100644
 +# xbox_input: the windows record keys in its key table (keyboard.c).
 +# xbox_nv2a: the window scans out the PVIDEO overlay (nv2a_mmio_hook.c).
 +target_link_libraries(xbox_video PUBLIC xbox_input xbox_nv2a)
++# fb_ui.c: the menus' drawn controls, anti-aliased with GDI+.
++if(WIN32)
++    target_link_libraries(xbox_video PUBLIC gdiplus)
++endif()
 +# The renderer setting offers Vulkan where src/kernel built its back end.
 +get_property(_xr_vulkan GLOBAL PROPERTY XBOXRECOMP_VULKAN_OK)
 +if(_xr_vulkan)
@@ -19008,7 +18980,7 @@ index 3fafbe7..fa5796c 100644
 +if(WIN32)
 +    # gpu_present.c: the framebuffer window's D3D11 presenter.
 +    # pace_stats.c: how evenly frames reach the screen ([PACE] lines).
-+    target_sources(xbox_video PRIVATE gpu_present.c pace_stats.c fb_shader.c fb_fire.c)
++    target_sources(xbox_video PRIVATE gpu_present.c pace_stats.c fb_shader.c)
 +    target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
 +                          d3d11 dxgi dxguid d3dcompiler)
 +else()
@@ -19019,640 +18991,246 @@ index 3fafbe7..fa5796c 100644
 +    target_sources(xbox_video PRIVATE fb_present_sdl.c)
 +    target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
 +endif()
-diff --git a/src/video/fb_fire.c b/src/video/fb_fire.c
+diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..4ad6148
+index 0000000..f6ca838
 --- /dev/null
-+++ b/src/video/fb_fire.c
-@@ -0,0 +1,598 @@
-+/**
-+ * A pixel fire along the bottom of the launcher's title card (fb_present.c,
-+ * [display] title_fire).
++++ b/src/video/fb_about.c
+@@ -0,0 +1,186 @@
++/* fb_about.c - the settings menu's About tab (fb_present.c).
 + *
-+ * Ported to C from Sprite Fusion's fire effect, fire.ts (MIT License,
-+ * Copyright (c) 2026 Hugo Duprez, https://www.spritefusion.com): the flame
-+ * tongues, licks, embers, smoke and glow, their colour ramps and their
-+ * motion are that effect's. Changed here: the fuel is a strip across the
-+ * whole width instead of one box, it burns until the launcher closes, the
-+ * glow of a long fire is scaled down so the overlapping lights don't burn
-+ * out to white, and the simulation runs in fixed 60 Hz steps.
++ * The tab lists the other ports by the same author and where to report a
++ * bug or support the work. It is only seen when the player opens it: no
++ * reminders, nothing on a timer, nothing during play. A link opens in the
++ * browser only when the player picks it; its address shows under the list,
++ * so it can also be typed in later.
 + *
-+ * It runs on a grid of chunky pixels (a 180th of the window's height each),
-+ * in the original's units: PX world units to a grid pixel. Colours are
-+ * packed as the original packs them, 0xAABBGGRR. fb_fire_frame steps it to
-+ * the present and paints it into the overlay's pixels that are still
-+ * black, so the title art, menu and panel stay on top and text keeps a
-+ * dark edge over the flames.
-+ *
-+ * The original's MIT licence text is in NOTICE.
-+ */
++ * The game is told apart by RECOMP_APP_NAME (each project's CMakeLists),
++ * and leaves itself out of its own list. "All ports" goes to the author's
++ * GitHub profile, which lists every port, so a game already released still
++ * points to the ones that come after it. */
++#include "fb_about.h"
 +
-+#include "fb_fire.h"
-+
-+#include <math.h>
-+#include <stdlib.h>
++#include <stdio.h>
 +#include <string.h>
-+#if defined(_WIN32)
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
 +#include <windows.h>
++#include <shellapi.h>
 +#endif
 +
-+#define PX    2.0f
-+#define SEED  37
-+#define GL    0.9f
-+#define SIZE  2.0f          /* the original's size option */
-+#define EVERY 3             /* a tongue on every third column (the original: second) */
-+#define MAXP  4096
-+#define MAXL  1024
-+#define MAXT  1024
-+#define STEP  (1.0 / 60.0)
-+
-+enum { FLAME, SMOKE_K, EMBER };
-+
-+typedef struct { float dx, h, w, dy; } Tongue;
-+typedef struct { float x, y, vx, vy, s, life, max; } Lick;
-+typedef struct {
-+    int k; float x, y, vx, vy, life, max; uint32_t col; float size, seed; int smokes;
-+} Part;
-+typedef struct { int w, h; uint32_t *d; } Px;
-+
-+static struct {
-+    int gw, gh, pxs;
-+    uint32_t *color, *light;
-+    int *bx, *by, nb;
-+    Tongue tg[MAXT]; int nt;
-+    Lick lk[MAXL]; int nl;
-+    Part ps[MAXP]; int np;
-+    double t;
-+    float x, y, ax, ay, vx, vy, lean, stretch, lv, wind, S, sS;
-+    int placed, inited;
-+    uint32_t rs;
-+    uint32_t ramp[9], heat[10], smoke_ramp[5], glow, smoke, smoke1, soot;
-+#if defined(_WIN32)
-+    LARGE_INTEGER last, freq;
++#ifndef RECOMP_APP_NAME
++#define RECOMP_APP_NAME "xboxrecomp"
 +#endif
-+    double acc;
-+} F;
 +
-+/* ---- the original's helpers --------------------------------------------- */
++#define GH "github.com/AsukaNeo/"
 +
-+static uint32_t rgb(float r, float g, float b, float a)
-+{
-+    return ((uint32_t)(int)a & 255u) << 24 | ((uint32_t)(int)b & 255u) << 16
-+         | ((uint32_t)(int)g & 255u) << 8 | ((uint32_t)(int)r & 255u);
-+}
-+static uint32_t hexc(uint32_t v) { return rgb((float)(v >> 16 & 255), (float)(v >> 8 & 255), (float)(v & 255), 255); }
-+static float ch(uint32_t c, int s) { return (float)(c >> s & 255u); }
-+static uint32_t mixc(uint32_t a, uint32_t b, float t)
-+{
-+    float u = 1 - t;
-+    return rgb(ch(a, 0) * u + ch(b, 0) * t, ch(a, 8) * u + ch(b, 8) * t,
-+               ch(a, 16) * u + ch(b, 16) * t, ch(a, 24) * u + ch(b, 24) * t);
-+}
-+static uint32_t rampc(const uint32_t *stops, int n, float t)
-+{
-+    float u = (t < 0 ? 0 : t > 0.9999f ? 0.9999f : t) * (n - 1);
-+    int i = (int)u;
-+    return mixc(stops[i], stops[i + 1], u - i);
-+}
-+static float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
-+static float clamp01(float v) { return clampf(v, 0, 1); }
-+static float smoothf(float a, float b, float x) { float t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); }
-+static float hashf(int n, int k)
-+{
-+    uint32_t v = (uint32_t)(n + 1 + k * 7919) * 2654435761u;
-+    return (float)(v % 100000u) / 100000.0f;
-+}
-+static float noisef(double x, int seed)
-+{
-+    double fl = floor(x);
-+    int i = (int)fl;
-+    float f = (float)(x - fl), u = f * f * (3 - 2 * f), a = hashf(i, seed) * 2 - 1;
-+    return a + (hashf(i + 1, seed) * 2 - 1 - a) * u;
-+}
-+static double rnext(void)
-+{
-+    uint32_t t = (F.rs += 0x6d2b79f5u);
-+    t = (t ^ (t >> 15)) * (t | 1u);
-+    t ^= t + (t ^ (t >> 7)) * (t | 61u);
-+    return (double)(t ^ (t >> 14)) / 4294967296.0;
-+}
-+static float rrange(float a, float b) { return a + (b - a) * (float)rnext(); }
-+static int rchance(float p) { return rnext() < p; }
-+static float flick(double t) { return 0.74f + 0.16f * noisef(t * 7.3, 1) + 0.1f * noisef(t * 19, 2); }
++static const struct port {
++    const char *app;      /* RECOMP_APP_NAME */
++    const char *name;     /* as the menu shows it */
++    const char *game;     /* the Xbox game it plays */
++    const char *repo;     /* github.com/AsukaNeo/<repo> */
++} s_ports[] = {
++    { "Exonerated",     "Exonerated",      "Deathrow",                         "Exonerated" },
++    { "AggroRoyale",    "Aggro Royale",    "Aggressive Inline",                "aggro-royale" },
++    { "FamousBiker2",   "Famous Biker 2",  "Dave Mirra Freestyle BMX 2",       "famous-biker-2" },
++    { "BMXAfterDark",   "BMX After Dark",  "BMX XXX",                          "bmx-after-dark" },
++    { "AgesGTOffline",  "AgesGT Offline",  "Sega GT Online",                   "agesgt-offline" },
++    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (pre-alpha)",      "titanium-legion" },
++};
++#define NPORTS ((int)(sizeof s_ports / sizeof s_ports[0]))
 +
-+/* ---- drawing into a grid ------------------------------------------------ */
++enum { K_VERSION, K_PORT, K_ALL = K_PORT + 100, K_KOFI, K_PAGE, K_BUG, K_NONE };
 +
-+static void px_set(Px *b, int x, int y, uint32_t c)
++static const struct port *self(void)
 +{
-+    if (x >= 0 && y >= 0 && x < b->w && y < b->h)
-+        b->d[y * b->w + x] = c;
-+}
-+static void px_blend(Px *b, int x, int y, uint32_t c, float a)
-+{
-+    uint32_t d;
-+    float oa, k;
 +    int i;
-+    if (x < 0 || y < 0 || x >= b->w || y >= b->h)
-+        return;
-+    i = y * b->w + x;
-+    d = b->d[i];
-+    oa = a + (ch(d, 24) / 255) * (1 - a);
-+    if (oa <= 0)
-+        return;
-+    k = a / oa;
-+    b->d[i] = rgb(ch(c, 0) * k + ch(d, 0) * (1 - k), ch(c, 8) * k + ch(d, 8) * (1 - k),
-+                  ch(c, 16) * k + ch(d, 16) * (1 - k), oa * 255);
++    for (i = 0; i < NPORTS; i++)
++        if (!strcmp(s_ports[i].app, RECOMP_APP_NAME))
++            return &s_ports[i];
++    return NULL;
 +}
-+static void px_add(Px *b, int x, int y, uint32_t c, float k)
++
++/* Row k as one of K_, with *port set for a port row. Rows: the version, the
++ * other ports, All ports, Ko-fi, then this game's page and bug reports. */
++static int row_kind(int k, const struct port **port)
 +{
-+    int i = y * b->w + x;
-+    uint32_t d = b->d[i];
-+    float r = ch(d, 0) + ch(c, 0) * k, g = ch(d, 8) + ch(c, 8) * k, bl = ch(d, 16) + ch(c, 16) * k;
-+    b->d[i] = rgb(r > 255 ? 255 : r, g > 255 ? 255 : g, bl > 255 ? 255 : bl, 255);
-+}
-+static void px_disc(Px *b, float cx, float cy, float r, uint32_t c, float a)
-+{
-+    float r2 = r * r;
-+    int x, y;
-+    if (a <= 0.01f)
-+        return;
-+    if (r <= 0.5f && a >= 1) {
-+        px_set(b, (int)lroundf(cx), (int)lroundf(cy), c);
-+        return;
-+    }
-+    for (y = (int)floorf(cy - r); y <= (int)ceilf(cy + r); y++) {
-+        float dy = y + 0.5f - cy;
-+        for (x = (int)floorf(cx - r); x <= (int)ceilf(cx + r); x++) {
-+            float dx = x + 0.5f - cx;
-+            if (dx * dx + dy * dy <= r2) {
-+                if (a >= 1) px_set(b, x, y, c);
-+                else        px_blend(b, x, y, c, a);
-+            }
++    const struct port *me = self();
++    int i, n = 0;
++    if (k == n++)
++        return K_VERSION;
++    for (i = 0; i < NPORTS; i++) {
++        if (&s_ports[i] == me)
++            continue;
++        if (k == n++) {
++            *port = &s_ports[i];
++            return K_PORT;
 +        }
 +    }
++    if (k == n++) return K_ALL;
++    if (k == n++) return K_KOFI;
++    if (me && k == n++) return K_PAGE;
++    if (me && k == n++) return K_BUG;
++    return K_NONE;
 +}
-+static void px_glow(Px *b, float cx, float cy, float r, uint32_t c, float k)
++
++const char *fb_about_name(const char *fallback)
 +{
-+    int x0, x1, y0, y1, x, y;
-+    if (r < 1 || k <= 0.01f)
-+        return;
-+    x0 = (int)floorf(cx - r); if (x0 < 0) x0 = 0;
-+    x1 = (int)ceilf(cx + r);  if (x1 > b->w - 1) x1 = b->w - 1;
-+    y0 = (int)floorf(cy - r); if (y0 < 0) y0 = 0;
-+    y1 = (int)ceilf(cy + r);  if (y1 > b->h - 1) y1 = b->h - 1;
-+    for (y = y0; y <= y1; y++) {
-+        float dy = (y + 0.5f - cy) / r;
-+        for (x = x0; x <= x1; x++) {
-+            float dx = (x + 0.5f - cx) / r, d = dx * dx + dy * dy, f;
-+            if (d >= 1)
-+                continue;
-+            f = 1 - sqrtf(d);
-+            px_add(b, x, y, c, f * f * k);
-+        }
++    const struct port *me = self();
++    return me ? me->name : fallback;
++}
++
++const char *fb_about_group(int k)
++{
++    const struct port *p = NULL;
++    switch (row_kind(k, &p)) {
++    case K_PORT: case K_ALL: return "More ports";
++    case K_KOFI:             return "Support";
++    case K_PAGE: case K_BUG: return "This game";
++    default:                 return NULL;
 +    }
 +}
 +
-+/* ---- the fire ----------------------------------------------------------- */
-+
-+static void spawn(int k, float x, float y, float vx, float vy, float life,
-+                  uint32_t col, float size, int smokes)
++int fb_about_count(void)
 +{
-+    Part *p;
-+    if (F.np >= MAXP)
-+        return;
-+    p = &F.ps[F.np++];
-+    p->k = k; p->x = x; p->y = y; p->vx = vx; p->vy = vy; p->life = p->max = life;
-+    p->col = col; p->size = size; p->seed = (float)rnext() * 100; p->smokes = smokes;
++    int k = 0;
++    const struct port *p;
++    while (k < FB_ABOUT_MAX_ROWS && row_kind(k, &p) != K_NONE)
++        k++;
++    return k;
 +}
 +
-+static void init_colours(void)
++const char *fb_about_url(int k, char *buf, size_t n)
 +{
-+    static const uint32_t fire[9] = { 0xffffff, 0xfff3a6, 0xffe26b, 0xffc23d, 0xff8a2a,
-+                                      0xf2561d, 0xc9281f, 0x8a1f17, 0x4a1712 };
-+    static const uint32_t smoke[5] = { 0x7b6f72, 0x5d5660, 0x433d48, 0x2b2630, 0x1a171e };
-+    int i;
-+    for (i = 0; i < 9; i++) F.ramp[i] = hexc(fire[i]);
-+    for (i = 0; i < 5; i++) F.smoke_ramp[i] = hexc(smoke[i]);
-+    F.smoke1 = hexc(0x5b5566);
-+    F.soot = hexc(0x0d0a12);
-+    for (i = 0; i < 8; i++) F.heat[i] = F.ramp[i];
-+    F.heat[8] = mixc(F.ramp[8], F.soot, 0.35f);
-+    F.heat[9] = mixc(F.ramp[8], F.soot, 0.65f);
-+    F.glow = rgb(255, 176, 96, 255);
-+    F.smoke = mixc(F.smoke1, F.ramp[6], 0.25f);
++    const struct port *p = NULL, *me = self();
++    switch (row_kind(k, &p)) {
++    case K_PORT: snprintf(buf, n, GH "%s", p->repo); return buf;
++    case K_ALL:  snprintf(buf, n, "github.com/AsukaNeo"); return buf;
++    case K_KOFI: snprintf(buf, n, "ko-fi.com/asukaneo"); return buf;
++    case K_PAGE: snprintf(buf, n, GH "%s", me->repo); return buf;
++    case K_BUG:  snprintf(buf, n, GH "%s/issues", me->repo); return buf;
++    default:     return NULL;
++    }
 +}
 +
-+/* The fuel: the bottom two rows of the grid, and a tongue on every other
-+ * column of it (the original's place()), plus four from random cells. */
-+static int place(int gw, int gh, int pxs)
++const char *fb_about_item(int k, const char *version, char *value, size_t n)
 +{
-+    int i, j, k, n = gw * 2;
-+    int *bx = (int *)realloc(F.bx, sizeof(int) * (size_t)n);
-+    int *by = bx ? (int *)realloc(F.by, sizeof(int) * (size_t)n) : NULL;
-+    uint32_t *c = (uint32_t *)realloc(F.color, sizeof(uint32_t) * (size_t)gw * gh);
-+    uint32_t *l = c ? (uint32_t *)realloc(F.light, sizeof(uint32_t) * (size_t)gw * gh) : NULL;
-+    if (bx) F.bx = bx;
-+    if (by) F.by = by;
-+    if (c) F.color = c;
-+    if (l) F.light = l;
-+    if (!bx || !by || !c || !l)
++    const struct port *p = NULL;
++    value[0] = 0;
++    switch (row_kind(k, &p)) {
++    case K_VERSION:
++        snprintf(value, n, "%s", version && version[0] ? version : "dev");
++        return "Version";
++    case K_PORT:
++        snprintf(value, n, "%s", p->game);
++        return p->name;
++    case K_ALL:  return "All ports";
++    case K_KOFI: snprintf(value, n, "Optional"); return "Support on Ko-fi";
++    case K_PAGE: return "Project page";
++    case K_BUG:  return "Report a bug";
++    default:     return "";
++    }
++}
++
++const char *fb_about_help(int k)
++{
++    static char buf[160];
++    char url[96];
++    const struct port *p = NULL;
++    int kind = row_kind(k, &p);
++    if (kind == K_VERSION)
++        return "Free and open source under the MIT licence. Needs your own copy of the game.";
++    if (!fb_about_url(k, url, sizeof url))
++        return NULL;
++    if (kind == K_PORT)
++        snprintf(buf, sizeof buf, "%s, by the same author: %s. Select opens it in your browser.",
++                 p->name, url);
++    else if (kind == K_ALL)
++        snprintf(buf, sizeof buf, "Every port by AsukaNeo, new ones included: %s. Select opens it in your browser.", url);
++    else if (kind == K_KOFI)
++        snprintf(buf, sizeof buf, "If you'd like to support the ports: %s. Select opens it in your browser.", url);
++    else
++        snprintf(buf, sizeof buf, "%s. Select opens it in your browser.", url);
++    return buf;
++}
++
++const char *fb_about_long_label(int k, const char *version, char *value, size_t n)
++{
++    static char buf[96];
++    const struct port *p = NULL;
++    const char *label = fb_about_item(k, version, value, n);
++    if (row_kind(k, &p) == K_PORT) {
++        snprintf(buf, sizeof buf, "%s (%s)", p->name, p->game);
++        label = buf;
++    }
++    if (row_kind(k, &p) != K_VERSION && !fb_about_url(k, value, n))
++        value[0] = 0;
++    return label;
++}
++
++int fb_about_open(int k)
++{
++    char url[96], full[112];
++    if (!fb_about_url(k, url, sizeof url))
 +        return 0;
-+    F.gw = gw; F.gh = gh; F.pxs = pxs;
-+    for (i = 0, k = 0; i < 2; i++)
-+        for (j = 0; j < gw; j++, k++)
-+            F.bx[k] = j, F.by[k] = gh - 2 + i;
-+    F.nb = n;
-+    F.ax = gw / 2 * PX;
-+    F.ay = gh * PX;
-+    F.x = F.ax; F.y = F.ay; F.placed = 1;
-+    F.nt = 0;
-+    {
-+        float fx = F.ax / PX, fy = F.ay / PX;
-+        for (j = 0; j < gw && F.nt < MAXT - 4; j += EVERY) {
-+            Tongue *t = &F.tg[F.nt++];
-+            t->dx = j - fx; t->h = 5 + 5 * hashf(j, 2); t->w = 1.5f + 0.6f * hashf(j, 3);
-+            t->dy = (gh - 2) - fy + 1;
-+        }
-+        for (k = 0; k < 4; k++) {
-+            Tongue *t = &F.tg[F.nt++];
-+            i = (int)(hashf(k, 9) * n);
-+            t->dx = F.bx[i] - fx; t->h = 4 + 3 * hashf(k, 4); t->w = 1.3f;
-+            t->dy = F.by[i] - fy + 1;
-+        }
-+    }
-+    F.np = F.nl = 0;
-+    return 1;
-+}
-+
-+static float height(int i)
-+{
-+    float h = F.tg[i].h;
-+    int n = SEED + i;
-+    float leap = fmaxf(0, noisef(F.t * 2.6 + n * 3.1, n + 70) - 0.55f) * 1.6f;
-+    /* Along a long strip, slow waves of taller and lower flames. */
-+    float wave = 0.5f + 0.5f * noisef(F.tg[i].dx * 0.045 + F.t * 0.35, 21);
-+    return (h + 0.25f * h * noisef(F.t * 3.3 + n * 1.7, n) + h * leap)
-+           * (0.9f + 0.1f * flick(F.t)) * F.S * F.lv * (1 + F.stretch) * (0.35f + 0.75f * wave);
-+}
-+
-+static void tip(int i, float *tx, float *ty)
-+{
-+    float h = height(i);
-+    *tx = F.x + (F.tg[i].dx + F.lean * h * 0.9f) * PX;
-+    *ty = F.y + (F.tg[i].dy - h * 0.88f + 4) * PX;
-+}
-+
-+static void shed(float dt)
-+{
-+    float L = F.lv * 0.7f, tx, ty;
-+    int i;
-+    for (i = 0; i < F.nt; i++) {
-+        if (L <= 0.02f)
-+            continue;
-+        if (rchance(0.12f * L)) {
-+            tip(i, &tx, &ty);
-+            spawn(FLAME, tx + rrange(-2, 2), ty + rrange(0, 8), rrange(-8, 8) + F.wind * 0.3f,
-+                  rrange(-60, -30), rrange(0.14f, 0.3f), 0, rrange(0.8f, 1.6f) * F.sS, rchance(0.12f));
-+        }
-+        if (rchance(0.05f * L) && F.nl < MAXL) {
-+            Lick *l = &F.lk[F.nl++];
-+            tip(i, &tx, &ty);
-+            l->x = tx / PX; l->y = ty / PX; l->vx = rrange(-6, 6) + F.wind * 0.15f;
-+            l->vy = rrange(-40, -24); l->s = rrange(0.9f, 1.7f) * F.sS; l->life = l->max = 0.26f;
-+        }
-+        if (rchance(0.008f * L * F.S))
-+            spawn(EMBER, F.x + (F.tg[i].dx + rrange(-3, 3)) * PX, F.y - rrange(10, 24) * F.S,
-+                  rrange(-30, 30) + F.wind * 0.4f, rrange(-120, -50), rrange(0.9f, 2.2f), 0, 1, 0);
-+        if (rchance(0.004f * L)) {
-+            tip(i, &tx, &ty);
-+            spawn(SMOKE_K, tx, ty - 6, rrange(-5, 5) + F.wind * 0.5f, rrange(-34, -20),
-+                  rrange(1.6f, 2.6f), F.smoke, rrange(1.6f, 2.8f) * F.sS, 0);
-+        }
-+    }
-+    for (i = F.nl - 1; i >= 0; i--) {
-+        Lick *l = &F.lk[i];
-+        if ((l->life -= dt) <= 0) {
-+            F.lk[i] = F.lk[--F.nl];
-+            continue;
-+        }
-+        l->x += l->vx * dt + noisef(F.t * 8 + i, 3) * 0.15f;
-+        l->y += l->vy * dt;
-+    }
-+}
-+
-+static void parts_update(float dt)
-+{
-+    int i;
-+    double t = F.t;
-+    for (i = F.np - 1; i >= 0; i--) {
-+        Part *p = &F.ps[i];
-+        if ((p->life -= dt) <= 0) {
-+            Part q = *p;
-+            F.ps[i] = F.ps[--F.np];
-+            if (q.smokes)
-+                spawn(SMOKE_K, q.x, q.y, q.vx * 0.6f, q.vy * 0.6f - 12, rrange(0.8f, 1.4f), 0, q.size * 0.7f, 0);
-+            continue;
-+        }
-+        if (p->k == FLAME) {
-+            p->vy -= 190 * dt;
-+            p->vx += sinf((float)(t * 17) + p->seed) * 60 * dt;
-+            p->vx -= p->vx * 5 * dt;
-+            p->vy -= p->vy * 3.2f * dt;
-+        } else if (p->k == SMOKE_K) {
-+            p->vy -= 32 * dt;
-+            p->vx += sinf((float)(t * 1.3) + p->seed) * 16 * dt;
-+            p->vx -= p->vx * 1.6f * dt;
-+            p->vy -= p->vy * 1.2f * dt;
-+        } else {
-+            p->vy += (-60 + sinf((float)(t * 3) + p->seed) * 40) * dt;
-+            p->vx += cosf((float)(t * 2.3) + p->seed) * 90 * dt;
-+            p->vx -= p->vx * 1.6f * dt;
-+            p->vy -= p->vy * 1.6f * dt;
-+        }
-+        p->x += p->vx * dt;
-+        p->y += p->vy * dt;
-+    }
-+}
-+
-+static void update(float dt)
-+{
-+    float k, kl;
-+    F.t += dt;
-+    F.lv = smoothf(0, 0.6f, (float)F.t);            /* lights, then burns on */
-+    F.wind = 50 * noisef(F.t * 0.25, 11);           /* a slow sway */
-+    k = 1 - expf(-dt * 10);
-+    kl = 1 - expf(-dt * 7);
-+    F.vx += (0 - F.vx) * k;
-+    F.vy += (0 - F.vy) * k;
-+    F.lean += (clampf((-F.vx + F.wind) / 520, -1.3f, 1.3f) - F.lean) * kl;
-+    F.stretch += (clampf(F.vy / 900, -0.3f, 0.45f) - F.stretch) * kl;
-+    shed(dt);
-+    /* The bed: a flame and now and then smoke from a random cell (the
-+     * original takes its smoke from the first cell, one box's corner). */
-+    if (F.nb && rchance(0.7f * F.lv * F.gw / 40)) {
-+        int i = (int)(rnext() * F.nb);
-+        spawn(FLAME, F.bx[i] * PX, F.by[i] * PX, rrange(-10, 10), rrange(-80, -40),
-+              rrange(0.16f, 0.3f), 0, rrange(1, 1.8f) * F.sS, 0);
-+    }
-+    if (F.nb && rchance(0.05f * F.lv)) {
-+        int i = (int)(rnext() * F.nb);
-+        spawn(SMOKE_K, F.bx[i] * PX, F.by[i] * PX - 8, rrange(-6, 6), rrange(-40, -20),
-+              rrange(1.2f, 2), F.smoke, rrange(2, 3.2f), 0);
-+    }
-+    parts_update(dt);
-+}
-+
-+static const float LAYERS[4][3] = { { 1, 1, 6 }, { 0.76f, 0.86f, 4 }, { 0.54f, 0.68f, 2 }, { 0.3f, 0.42f, 0 } };
-+
-+static void tongue(Px *buf, float x, float y, float h, float w, float sx, int n)
-+{
-+    int L, r, px;
-+    if (h < 1)
-+        return;
-+    for (L = 0; L < 4; L++) {
-+        float H = h * LAYERS[L][1];
-+        uint32_t col = F.ramp[(int)LAYERS[L][2]];
-+        for (r = 0; r <= H; r++) {
-+            float u = r / fmaxf(1, H);
-+            float half = w * LAYERS[L][0] * powf(1 - u, 0.85f) * fminf(1, (r + 1.5f) / 3.5f)
-+                         + noisef(F.t * 9 + r * 0.45, n) * 0.5f;
-+            float cx = x + sx * u * u * LAYERS[L][1] + noisef(F.t * 4 + r * 0.2, n + 7) * u * 1.1f;
-+            if (half < 0.3f)
-+                continue;
-+            for (px = (int)lroundf(cx - half); px <= (int)lroundf(cx + half); px++)
-+                px_set(buf, px, (int)lroundf(y - r), col);
-+        }
-+    }
-+}
-+
-+static int far_first(const void *a, const void *b)
-+{
-+    float da = fabsf(F.tg[*(const int *)a].dx), db = fabsf(F.tg[*(const int *)b].dx);
-+    return da < db ? 1 : da > db ? -1 : 0;
-+}
-+
-+static void flames(Px *buf, Px *light)
-+{
-+    static int order[MAXT];
-+    float fx = F.x / PX, fy = F.y / PX, fl, br;
-+    int i, n = F.nt;
-+
-+    for (i = 0; i < F.nb; i++) {
-+        float h = hashf(F.bx[i] * 73 + F.by[i] * 151, 5), T;
-+        if (h > 0.2f)
-+            continue;
-+        T = clamp01(0.4f + 0.6f * noisef(F.t * (5 + h * 20), F.bx[i] * 7 + F.by[i])) * F.lv;
-+        if (T > 0.45f) {
-+            int idx = 2 + (int)floorf((1 - T) * 7);
-+            px_set(buf, F.bx[i], F.by[i], F.heat[idx > 9 ? 9 : idx]);
-+        }
-+    }
-+    for (i = 0; i < n; i++)
-+        order[i] = i;
-+    qsort(order, (size_t)n, sizeof order[0], far_first);
-+    for (i = 0; i < n; i++) {
-+        int j = order[i], m = SEED + j;
-+        float h = height(j);
-+        if (h < 1)
-+            continue;
-+        tongue(buf, fx + F.tg[j].dx, fy + F.tg[j].dy + 1, h,
-+               F.tg[j].w * F.sS * (1 - 0.25f * fabsf(F.lean)),
-+               noisef(F.t * 2.2 + m, m + 40) * 2 * F.S + F.lean * h * 0.9f - clampf(F.tg[j].dx * 0.25f, -2, 2),
-+               m * 13);
-+    }
-+    for (i = 0; i < F.nl; i++) {
-+        Lick *l = &F.lk[i];
-+        float k = l->life / l->max, r = l->s * (0.4f + 0.6f * k);
-+        px_disc(buf, l->x, l->y, r + 0.6f, k > 0.5f ? F.ramp[5] : F.ramp[6], 1);
-+        if (k > 0.35f)
-+            px_disc(buf, l->x, l->y - 0.3f, r * 0.6f, k > 0.7f ? F.ramp[2] : F.ramp[4], 1);
-+    }
-+    /* A long fire's glow: the original's every-fifth-tongue lights, spaced
-+     * wider and dimmer, since a row of them adds up where one fire's don't. */
-+    fl = flick(F.t);
-+    br = 0.92f + 0.08f * sinf((float)(F.t * 2.1));
-+    for (i = 2; i < n - 4; i += 10) {
-+        px_glow(light, fx + F.tg[i].dx, fy + F.tg[i].dy - 10 * F.S, 50 * GL * F.sS * br, F.glow,
-+                0.36f * fl * F.lv * 0.3f);
-+        px_glow(light, fx + F.tg[i].dx, fy + F.tg[i].dy - 3, 16 * GL * F.sS, F.ramp[2],
-+                0.26f * fl * F.lv * 0.4f);
-+    }
-+}
-+
-+static void parts_draw(Px *buf, Px *light, int smoke)
-+{
-+    int i;
-+    for (i = 0; i < F.np; i++) {
-+        Part *p = &F.ps[i];
-+        float k = p->life / p->max, age = 1 - k, ax = p->x / PX, ay = p->y / PX;
-+        if ((p->k == SMOKE_K) != smoke)
-+            continue;
-+        if (p->k == SMOKE_K) {
-+            float r = p->size * (0.65f + fminf(1, age * 2.5f) * 0.45f + age * 0.4f);
-+            float a = fminf(1, age * 12) * fminf(1, k * 2.4f) * 0.55f * 0.5f;   /* fainter over black */
-+            uint32_t c = p->col ? mixc(p->col, rampc(F.smoke_ramp, 5, age), age)
-+                                : rampc(F.smoke_ramp, 5, age * 1.05f);
-+            px_disc(buf, ax, ay, r, c, a * 0.45f);
-+            px_disc(buf, ax + r * 0.05f, ay + r * 0.06f, r * 0.74f, c, a * 0.62f);
-+            if (age < 0.5f)
-+                px_disc(buf, ax - r * 0.22f, ay - r * 0.3f, r * 0.5f, mixc(c, F.ramp[0], 0.12f),
-+                        a * 0.4f * (1 - age * 2));
-+        } else if (p->k == FLAME) {
-+            float heat = fminf(0.999f, powf(age, 0.62f) + fmodf(p->seed, 1) * 0.1f);
-+            int idx = (int)floorf(heat * 8);
-+            float r;
-+            uint32_t c;
-+            if (idx > 7) idx = 7;
-+            r = p->size * (0.55f + 0.45f * fminf(1, age * 7)) * (1 - age * 0.55f);
-+            c = F.ramp[idx];
-+            if (idx >= 7) {
-+                px_disc(buf, ax, ay, r, c, fminf(1, k * 3) * 0.85f);
-+            } else {
-+                px_disc(buf, ax, ay, r, F.ramp[idx + 2 > 8 ? 8 : idx + 2], 1);
-+                px_disc(buf, ax - r * 0.16f, ay - r * 0.22f, r * 0.78f, c, 1);
-+                if (r > 1.6f) px_disc(buf, ax, ay - r * 0.9f, r * 0.42f, c, 1);
-+                if (idx <= 3 && r > 1.8f)
-+                    px_disc(buf, ax - r * 0.28f, ay - r * 0.34f, r * 0.36f, F.ramp[idx ? idx - 1 : 0], 1);
-+                if (idx < 6) px_glow(light, ax, ay, r * 2.4f + 2, c, 0.18f * k);
-+            }
-+        } else {
-+            uint32_t c = k > 0.5f ? (sinf((float)(F.t * 22) + p->seed * 3) > -0.2f ? F.ramp[2] : F.ramp[4])
-+                         : k > 0.2f ? F.ramp[4] : F.ramp[6];
-+            px_set(buf, (int)floorf(ax), (int)floorf(ay), c);
-+            px_glow(light, ax, ay, 3, c, 0.3f * k);
-+        }
-+    }
-+}
-+
-+/* ---- the caller's side -------------------------------------------------- */
-+
-+void fb_fire_reset(void)
-+{
-+    F.t = 0;
-+    F.np = F.nl = 0;
-+    F.acc = 0;
-+#if defined(_WIN32)
-+    F.last.QuadPart = 0;
-+#endif
-+}
-+
-+void fb_fire_frame(uint32_t *bits, int w, int h, int base,
-+                   int hx0, int hy0, int hx1, int hy1)
-+{
-+    int pxs, gw, gh, steps = 0, gx, gy;
-+    Px buf, light;
-+
-+    if (!bits || w < 16 || h < 16)
-+        return;
-+    if (base > h) base = h;
-+    if (base < h / 4) base = h / 4;
-+    if (!F.inited) {
-+        init_colours();
-+        F.rs = 1;
-+        F.S = SIZE;
-+        F.sS = sqrtf(SIZE);
-+        F.inited = 1;
-+    }
-+    pxs = h / 180;
-+    if (pxs < 2) pxs = 2;
-+    gw = (w + pxs - 1) / pxs;
-+    gh = base / pxs;                    /* the fuel's bottom row ends at base */
-+    if ((gw != F.gw || gh != F.gh || pxs != F.pxs) && !place(gw, gh, pxs))
-+        return;
-+
-+    /* Fixed 60 Hz steps up to now; after a stall, at most a tenth of a
-+     * second's worth rather than a burst. */
-+#if defined(_WIN32)
-+    {
-+        LARGE_INTEGER now;
-+        QueryPerformanceCounter(&now);
-+        if (!F.freq.QuadPart)
-+            QueryPerformanceFrequency(&F.freq);
-+        if (F.last.QuadPart)
-+            F.acc += (double)(now.QuadPart - F.last.QuadPart) / (double)F.freq.QuadPart;
-+        else
-+            F.acc = STEP;
-+        F.last = now;
-+    }
++    snprintf(full, sizeof full, "https://%s", url);
++    fprintf(stderr, "[ABOUT] opening %s\n", full);
++#ifdef _WIN32
++    return (INT_PTR)ShellExecuteA(NULL, "open", full, NULL, NULL, SW_SHOWNORMAL) > 32;
 +#else
-+    F.acc += 1.0 / 30.0;
++    return 0;
 +#endif
-+    if (F.acc > 0.1)
-+        F.acc = 0.1;
-+    while (F.acc >= STEP && steps < 6) {
-+        update((float)STEP);
-+        F.acc -= STEP;
-+        steps++;
-+    }
-+
-+    memset(F.color, 0, sizeof(uint32_t) * (size_t)gw * gh);
-+    memset(F.light, 0, sizeof(uint32_t) * (size_t)gw * gh);
-+    buf.w = light.w = gw;
-+    buf.h = light.h = gh;
-+    buf.d = F.color;
-+    light.d = F.light;
-+    parts_draw(&buf, &light, 1);
-+    flames(&buf, &light);
-+    parts_draw(&buf, &light, 0);
-+
-+    /* Over black, colour by its alpha plus the light, into the window's
-+     * pixels (0x00RRGGBB) that are still black: the page stays on top. */
-+    for (gy = 0; gy < gh; gy++) {
-+        for (gx = 0; gx < gw; gx++) {
-+            uint32_t c = F.color[gy * gw + gx], l = F.light[gy * gw + gx], pix;
-+            float a = ch(c, 24) / 255.0f, r, g, b;
-+            int x, y, x0 = gx * pxs, y0 = gy * pxs, x1 = x0 + pxs, y1 = y0 + pxs;
-+            if (!(c >> 24) && !(l & 0xFFFFFFu))
-+                continue;
-+            r = ch(c, 0) * a + ch(l, 0);
-+            g = ch(c, 8) * a + ch(l, 8);
-+            b = ch(c, 16) * a + ch(l, 16);
-+            pix = (uint32_t)(r > 255 ? 255 : r) << 16 | (uint32_t)(g > 255 ? 255 : g) << 8
-+                | (uint32_t)(b > 255 ? 255 : b);
-+            if (!pix)
-+                continue;
-+            if (x1 > w) x1 = w;
-+            if (y1 > base) y1 = base;
-+            for (y = y0; y < y1; y++) {
-+                uint32_t *row = bits + (size_t)y * w;
-+                int in_hole = y >= hy0 && y < hy1;
-+                for (x = x0; x < x1; x++)
-+                    if (!(row[x] & 0xF8F8F8u) && !(in_hole && x >= hx0 && x < hx1))
-+                        row[x] = pix;
-+            }
-+        }
-+    }
 +}
-diff --git a/src/video/fb_fire.h b/src/video/fb_fire.h
+diff --git a/src/video/fb_about.h b/src/video/fb_about.h
 new file mode 100644
-index 0000000..0626ffc
+index 0000000..020418e
 --- /dev/null
-+++ b/src/video/fb_fire.h
-@@ -0,0 +1,19 @@
-+/**
-+ * The launcher's pixel fire (fb_fire.c), after Sprite Fusion's fire.ts (MIT).
-+ */
-+#ifndef FB_FIRE_H
-+#define FB_FIRE_H
++++ b/src/video/fb_about.h
+@@ -0,0 +1,37 @@
++/* fb_about.h - the settings menu's About tab: this game's version and
++ * project page, the other ports by the same author, and the support link.
++ * Nothing here runs unless the player opens the tab and picks a row. */
++#ifndef FB_ABOUT_H
++#define FB_ABOUT_H
 +
-+#include <stdint.h>
++#include <stddef.h>
 +
-+/* Steps the fire to now and paints it into the w x h pixels (0x00RRGGBB, as
-+ * GDI leaves them) that are still black, burning up from the row base and
-+ * leaving the rectangle hx0,hy0 - hx1,hy1 alone (a panel; empty for none).
-+ * Call once per launcher frame. */
-+void fb_fire_frame(uint32_t *bits, int w, int h, int base,
-+                   int hx0, int hy0, int hx1, int hy1);
++#define FB_ABOUT_MAX_ROWS 10
 +
-+/* Starts it over: it lights again from nothing at the next frame. */
-+void fb_fire_reset(void);
++#ifdef __cplusplus
++extern "C" {
++#endif
 +
++/* This game's name as players know it ("Famous Biker 2"), or fallback. */
++const char *fb_about_name(const char *fallback);
++/* The small heading row k sits under, or NULL. */
++const char *fb_about_group(int k);
++/* The rows the tab shows, 0..count-1. */
++int fb_about_count(void);
++/* Row k's label, and its value text (right-hand column) in value. */
++const char *fb_about_item(int k, const char *version, char *value, size_t n);
++/* The line under the list while row k is selected: where it goes. */
++const char *fb_about_help(int k);
++/* Row k's address without "https://" in buf, or NULL for no link. */
++const char *fb_about_url(int k, char *buf, size_t n);
++/* Row k's label with the game it plays, for menus with no help line:
++ * "Aggro Royale (Aggressive Inline)". */
++const char *fb_about_long_label(int k, const char *version, char *value, size_t n);
++/* Opens row k's page in the default browser. Returns 1 if it opened one,
++ * 0 for a row with no link (the version). */
++int fb_about_open(int k);
++
++#ifdef __cplusplus
++}
++#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..9c1f0a4 100644
+index cee70c0..a3737d7 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
-@@ -1,659 +1,5461 @@
+@@ -1,659 +1,5537 @@
 -/**
 - * Show the guest framebuffer in a window.
 - *
@@ -20423,7 +20001,8 @@ index cee70c0..9c1f0a4 100644
 +#include "keyboard.h"   /* src/input */
 +#include "pace_stats.h"
 +#include "fb_shader.h"
-+#include "fb_fire.h"
++#include "fb_about.h"
++#include "fb_ui.h"
 +#include "recomp_exit_hook.h"
 +
 +/* The largest render scale: an NV2A surface is at most 2048 pixels on a side
@@ -20759,7 +20338,6 @@ index cee70c0..9c1f0a4 100644
 +    int  square;            /* [input] square_stick: full diagonals, as on the Duke */
 +    int  playstation;       /* [input] playstation: XBOX_PS_OFF, _ON or _AUTO */
 +    int  volume;            /* [audio] volume: master volume, 0 to 100 */
-+    int  title_fire;        /* [display] title_fire: the launcher's pixel fire (fb_fire.c) */
 +    int  skip_intros;       /* [game] skip_intros: the game's intro movies stay unplayed */
 +    int  focus_pause;       /* the game and its sound wait while the window is in the background */
 +    int  gpu;               /* the GPU back end draws: GPU_D3D11 or GPU_VULKAN (non-zero), or 0 */
@@ -21046,7 +20624,6 @@ index cee70c0..9c1f0a4 100644
 +    c->playstation = !_stricmp(buf, "on") || !strcmp(buf, "1") ? XBOX_PS_ON
 +                      : !_stricmp(buf, "off") || !strcmp(buf, "0") ? XBOX_PS_OFF
 +                      : XBOX_PS_AUTO;
-+    c->title_fire = cfg_int("RECOMP_TITLE_FIRE", "title_fire", 1) != 0;
 +    c->volume = cfg_int_in("audio", "RECOMP_VOLUME", "volume", 100);
 +    if (c->volume < 0) c->volume = 0;
 +    if (c->volume > 100) c->volume = 100;
@@ -21152,15 +20729,9 @@ index cee70c0..9c1f0a4 100644
 +enum { LAUNCHER_OFF, LAUNCHER_CARD, LAUNCHER_SETTINGS };
 +static volatile LONG s_launcher;
 +static int           s_launcher_used;   /* it ran: draw black until a frame */
-+/* The title fire (fb_fire.c): the page as last drawn, before the fire, so a
-+ * fire frame only copies it back; where the fire's fuel line sits; and the
-+ * 30 Hz tick that asks for a fire frame. */
-+static uint32_t     *s_page;
-+static int           s_page_w, s_page_h, s_fire_base;
-+static RECT          s_fire_hole;       /* the settings panel: no fire inside */
-+static volatile int  s_fire_tick;
 +static HANDLE        s_launcher_play;   /* set when Play is chosen */
 +static char          s_launcher_version[48];
++static char          s_about_version[32];   /* the About tab\'s Version row */
 +
 +static void ov_mouse(HWND hwnd, int x, int y, int button);
 +
@@ -21857,12 +21428,12 @@ index cee70c0..9c1f0a4 100644
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_FOCUSPAUSE, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
 +       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO,
-+       OV_PSPADS, OV_VOLUME, OV_FIRE, OV_ITEMS };
++       OV_PSPADS, OV_VOLUME, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
 +#define OV_MAX_ROWS 24
 +
-+enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_COUNT };
++enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_ABOUT, PG_COUNT };
 +static const char *const s_page_names[PG_COUNT] = {
-+    "Display", "Graphics", "Controls", "System"
++    "Display", "Graphics", "Controls", "System", "About"
 +};
 +
 +/* The renderer and widescreen picked in the overlay. The back end is chosen
@@ -22180,13 +21751,18 @@ index cee70c0..9c1f0a4 100644
 +#endif
 +        rows[n++] = OV_DEFAULTS;
 +        break;
++    case PG_ABOUT: {
++        int k, c = fb_about_count();
++        for (k = 0; k < c; k++)
++            rows[n++] = OV_ABOUT0 + k;
++        return n;
++    }
 +    default:
 +        if (s_launcher) {
 +            rows[n++] = OV_VOLUME;
 +            rows[n++] = OV_FOCUSPAUSE;
 +            if (xbox_PathHasIntroMovies())
 +                rows[n++] = OV_SKIPINTRO;
-+            rows[n++] = OV_FIRE;
 +            rows[n++] = OV_DEFAULTS;
 +            rows[n++] = OV_BACK;
 +            return n;
@@ -22207,20 +21783,6 @@ index cee70c0..9c1f0a4 100644
 +    if (!s_launcher && restart_pending())
 +        rows[n++] = OV_RESTART;
 +    return n;
-+}
-+
-+/* The most rows any tab has, so the panel keeps its size between tabs. */
-+static int ov_max_rows(void)
-+{
-+    int rows[OV_MAX_ROWS], p, n, most = 0;
-+    for (p = 0; p < PG_COUNT; p++) {
-+        n = ov_page_rows(p, rows);
-+        if (n > most)
-+            most = n;
-+    }
-+    /* and room for an Apply or Restart row to come without the panel
-+     * growing under the cursor */
-+    return most < OV_MAX_ROWS ? most + 1 : most;
 +}
 +
 +/* The rows the menu shows now, as OV_ items: the launcher's title card, or
@@ -22255,13 +21817,17 @@ index cee70c0..9c1f0a4 100644
 +
 +static void ov_item(int i, const char **label, char *value, size_t n)
 +{
++    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST) {
++        *label = fb_about_item(i - OV_ABOUT0, s_about_version, value, n);
++        return;
++    }
 +    static const char *const labels[OV_ITEMS] = {
 +        "Display mode", "Monitor", "Resolution", "Apply display changes", "VSync", "Filter", "Scale", "Renderer", "Render resolution",
 +        "Widescreen (16:9)", "Anisotropic filtering", "Sharpening", "Anti-aliasing",
 +        "Frame generation", "FPS counter", "Rumble", "Stick dead zone", "Pause in background", "Take screenshot",
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Resume",
 +        "Play", "Settings", "Back", "Refresh rate", "Restore defaults", "Shader", "Square stick", "Skip intro movies",
-+        "PlayStation pads", "Master volume", "Title fire"
++        "PlayStation pads", "Master volume"
 +    };
 +    if (s_gpu_pending < 0)
 +        s_gpu_pending = s_cfg.gpu;
@@ -22324,7 +21890,6 @@ index cee70c0..9c1f0a4 100644
 +    case OV_RUMBLE:     snprintf(value, n, "%s", xbox_InputGetRumble() ? "On" : "Off"); break;
 +    case OV_SQUARE:     snprintf(value, n, "%s", xbox_InputGetSquareStick() ? "On" : "Off"); break;
 +    case OV_SKIPINTRO:  snprintf(value, n, "%s", xbox_PathGetSkipIntros() ? "On" : "Off"); break;
-+    case OV_FIRE:       snprintf(value, n, "%s", s_cfg.title_fire ? "On" : "Off"); break;
 +    case OV_PSPADS: {
 +        int m = xbox_InputGetPlayStation();
 +        snprintf(value, n, "%s", m == XBOX_PS_ON ? "On" : m == XBOX_PS_OFF ? "Off" : "Auto");
@@ -22346,6 +21911,8 @@ index cee70c0..9c1f0a4 100644
 +/* What each row does, shown under the list while it is selected. */
 +static const char *ov_help(int i)
 +{
++    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST)
++        return fb_about_help(i - OV_ABOUT0);
 +    static const char *const help[OV_ITEMS] = {
 +        "Windowed, Borderless (the desktop's resolution) or Fullscreen (the resolution below). Alt+Enter or F11 also switch.",
 +        "The monitor the game shows on, numbered as Windows numbers them.",
@@ -22378,8 +21945,7 @@ index cee70c0..9c1f0a4 100644
 +        "Stretches the stick\'s diagonals to the corners, as on the original Xbox pad. For games that run faster on a diagonal.",
 +        "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play.",
 +        "DualShock 4 and DualSense, by USB or Bluetooth. Auto ignores them while an Xbox pad (or Steam Input, DS4Windows) is connected.",
-+        "The volume of everything the game plays: music, effects and movies.",
-+        "The pixel fire along the bottom of this screen and the title card."
++        "The volume of everything the game plays: music, effects and movies."
 +    };
 +    if (i == OV_GPU && GPU_HAVE_VULKAN)
 +        return "GPU draws at higher resolutions with Direct3D 11 or Vulkan (newer, falls back to "
@@ -22431,7 +21997,6 @@ index cee70c0..9c1f0a4 100644
 +    ok &= WritePrivateProfileStringA("display", "shader", fb_shader_get()[0] ? fb_shader_get() : "off", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "pause_on_focus_loss", s_cfg.focus_pause ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "frame_gen", frame_gen_name(s_cfg.frame_gen), s_ini);
-+    ok &= WritePrivateProfileStringA("display", "title_fire", s_cfg.title_fire ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("input", "rumble", xbox_InputGetRumble() ? "1" : "0", s_ini);
 +    snprintf(v, sizeof v, "%d", xbox_InputGetDeadZone());
 +    ok &= WritePrivateProfileStringA("input", "deadzone", v, s_ini);
@@ -22522,9 +22087,15 @@ index cee70c0..9c1f0a4 100644
 +        SetEvent(s_launcher_play);
 +}
 +
++static void ov_move(int dir);
++
 +static void ov_change(HWND hwnd, int dir)
 +{
 +    int i;
++    if (s_launcher == LAUNCHER_CARD) {  /* the title card's buttons are a row; Enter changes one */
++        ov_move(dir);
++        return;
++    }
 +    switch (ov_current()) {
 +    case OV_DISPMODE:
 +    case OV_MONITOR:
@@ -22589,9 +22160,6 @@ index cee70c0..9c1f0a4 100644
 +        if (s_cfg.volume < 0) s_cfg.volume = 0;
 +        if (s_cfg.volume > 100) s_cfg.volume = 100;
 +        volume_apply();
-+        break;
-+    case OV_FIRE:
-+        s_cfg.title_fire = !s_cfg.title_fire;
 +        break;
 +    case OV_SKIPINTRO:
 +        s_cfg.skip_intros = !xbox_PathGetSkipIntros();
@@ -22675,14 +22243,28 @@ index cee70c0..9c1f0a4 100644
 +        focus_pause_update();
 +        s_cfg.skip_intros = d.skip_intros;
 +        xbox_PathSetSkipIntros(d.skip_intros);
-+        s_cfg.title_fire = d.title_fire;
 +        break;
 +    }
 +    ov_status("This tab is back to its defaults");
 +}
 +
++/* An About row: its page in the browser. A browser can\'t show over a
++ * full-screen game, so the game steps down to the taskbar first (it pauses
++ * there unless "Pause in background" is off). */
++static void about_open(HWND hwnd, int k)
++{
++    if (s_disp.mode != MODE_WINDOWED)
++        ShowWindow(hwnd, SW_MINIMIZE);
++    if (fb_about_open(k))
++        ov_status("Opened in your browser");
++}
++
 +static void ov_activate(HWND hwnd)
 +{
++    if (ov_current() >= OV_ABOUT0 && ov_current() <= OV_ABOUTLAST) {
++        about_open(hwnd, ov_current() - OV_ABOUT0);
++        return;
++    }
 +    switch (ov_current()) {
 +    case OV_SCREENSHOT: take_screenshot(); ov_status(s_notice); break;
 +    case OV_SAVE:       ov_save(); break;
@@ -23015,32 +22597,6 @@ index cee70c0..9c1f0a4 100644
 +    ov_fill(&r, c);
 +}
 +
-+/* A key or button prompt: its name in an outlined cap, then what it does.
-+ * Returns the x where the next one starts. */
-+static int ov_prompt(int x, int y, int h, const char *key, const char *what)
-+{
-+    SIZE ks, ws;
-+    RECT r;
-+    int pad = h / 3;
-+    HPEN pen, oldp;
-+    HBRUSH oldb;
-+
-+    GetTextExtentPoint32A(s_ov.dc, key, (int)strlen(key), &ks);
-+    GetTextExtentPoint32A(s_ov.dc, what, (int)strlen(what), &ws);
-+    SetRect(&r, x, y, x + ks.cx + pad * 2, y + h);
-+    pen = CreatePen(PS_SOLID, h > 30 ? 2 : 1, s_th.dim);
-+    oldp = (HPEN)SelectObject(s_ov.dc, pen);
-+    oldb = (HBRUSH)SelectObject(s_ov.dc, GetStockObject(NULL_BRUSH));
-+    RoundRect(s_ov.dc, r.left, r.top, r.right, r.bottom, h / 2, h / 2);
-+    SelectObject(s_ov.dc, oldb);
-+    SelectObject(s_ov.dc, oldp);
-+    DeleteObject(pen);
-+    ov_text(key, r, DT_CENTER, s_th.text);
-+    SetRect(&r, r.right + pad, y, r.right + pad + ws.cx, y + h);
-+    ov_text(what, r, DT_LEFT, s_th.dim);
-+    return r.right + h;
-+}
-+
 +/* The project's art: RCDATA resources in the exe (PNGs, decoded with WIC),
 + * each cropped to the area that is not black. RECOMP_OVERLAY_LOGO goes in
 + * the overlay's left column; RECOMP_TITLE_CARD (a wordmark) and
@@ -23215,77 +22771,183 @@ index cee70c0..9c1f0a4 100644
 +    return ui_font_face(s_th.font, px, weight);
 +}
 +
-+/* The launcher's title card: the wordmark, the menu under it, the version
-+ * at the bottom left and the author's mark at the bottom right. */
++/* The prompts' style: the keyboard's keys until a pad moves the menu, then
++ * that pad's buttons (Xbox or PlayStation), switching back on a key. */
++static int ov_mode(void)
++{
++    const char *force = getenv("RECOMP_UI_PROMPTS");   /* keys, xbox or ps: for screenshots */
++    if (force && *force)
++        return !_stricmp(force, "xbox") ? UI_XBOX : !_stricmp(force, "ps") ? UI_PS : UI_KEYS;
++    if (!s_ov.pad_prompts)
++        return UI_KEYS;
++    return xbox_InputPortIsPlayStation(0) ? UI_PS : UI_XBOX;
++}
++
++/* The small heading a row sits under in its tab. NULL keeps the row under
++ * the heading before it. */
++static const char *ov_group(int i)
++{
++    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST)
++        return fb_about_group(i - OV_ABOUT0);
++    switch (i) {
++    case OV_DISPMODE: case OV_MONITOR: case OV_RESOLUTION: case OV_REFRESH:
++    case OV_APPLY: case OV_VSYNC:
++        return "Screen";
++    case OV_SCALE: case OV_WIDE: 
++        return "Picture";
++    case OV_FRAMEGEN: case OV_FPS:
++        return "Frame rate";
++    case OV_GPU: case OV_RENDER:
++        return "Renderer";
++    case OV_FILTER: case OV_ANISO: case OV_SHARPEN: case OV_FXAA: case OV_SHADER:
++        return "Image quality";
++    case OV_RUMBLE: case OV_DEADZONE: case OV_SQUARE: case OV_PSPADS:
++        return "Controller";
++    case OV_VOLUME:
++        return "Sound";
++    case OV_FOCUSPAUSE: case OV_SKIPINTRO:
++        return "Behaviour";
++    case OV_DEFAULTS:
++        return "Defaults";
++    case OV_SCREENSHOT: case OV_SAVE: case OV_EXIT:
++        return "Session";
++    default:
++        return NULL;
++    }
++}
++
++/* A row drawn as a slider: its value as a fraction of the bar. */
++static int ov_slider(int i, const char *value, float *frac)
++{
++    if (i == OV_VOLUME || i == OV_SHARPEN) {
++        *frac = (float)atoi(value) / 100.0f;
++        return 1;
++    }
++    return 0;
++}
++
++/* A row drawn as an on/off switch: an On/Off value on a row that only
++ * turns something on or off (not a choice that happens to be Off). */
++static int ov_toggle(int i, const char *value)
++{
++    if (strcmp(value, "On") && strcmp(value, "Off"))
++        return 0;
++    return i != OV_SHADER && i != OV_FRAMEGEN && i != OV_PSPADS && i != OV_SHARPEN && i != OV_VOLUME
++        && i != OV_FXAA;                 /* Off, FXAA or SMAA */
++}
++
++/* A tab's list height: its rows and the group headings between them. */
++static int ov_list_h(int page, int row, int hrow)
++{
++    int rows[OV_MAX_ROWS], n = ov_page_rows(page, rows), i, h = 0;
++    const char *last = NULL, *g;
++    for (i = 0; i < n; i++) {
++        g = ov_group(rows[i]);
++        if (g && (!last || strcmp(g, last))) {
++            h += hrow;
++            last = g;
++        }
++        h += row;
++    }
++    return h;
++}
++
++/* The tallest tab's list, plus room for an Apply or Restart row to come,
++ * so the panel keeps its size between tabs. */
++static int ov_list_max_h(int row, int hrow)
++{
++    int p, h, most = 0;
++    for (p = 0; p < PG_COUNT; p++)
++        if ((h = ov_list_h(p, row, hrow)) > most)
++            most = h;
++    return most + row;
++}
++
++static COLORREF ov_mix(COLORREF a, COLORREF b, int pct)
++{
++    return RGB((GetRValue(a) * pct + GetRValue(b) * (100 - pct)) / 100,
++               (GetGValue(a) * pct + GetGValue(b) * (100 - pct)) / 100,
++               (GetBValue(a) * pct + GetBValue(b) * (100 - pct)) / 100);
++}
++
++/* The launcher's title card: the wordmark in the middle, the menu as a row
++ * of pill buttons under it, and a footer with the game's name and version
++ * on the left, the prompts in the middle and the author's mark on the
++ * right. The same in every port; only the art and accent change. Left and
++ * right move along the row as well as up and down. */
 +static void launcher_card(int cw, int ch)
 +{
-+    int rows[OV_MAX_ROWS], n = ov_rows(rows), i, fh, row, menu_w, top;
++    int rows[OV_MAX_ROWS], n = ov_rows(rows), i, fh, ph, gap, total, x, y, mode = ov_mode();
++    int widths[OV_MAX_ROWS];
++    char labels[OV_MAX_ROWS][64];
 +    HFONT big, fine, oldf;
 +    RECT r;
 +
 +    art_load(&s_card, "RECOMP_TITLE_CARD");
 +    art_load(&s_mark, "RECOMP_TITLE_MARK");
-+    fh = ch / 20;
-+    if (fh > 44) fh = 44;
-+    if (fh < 14) fh = 14;
-+    row = fh * 2;
++    fh = ch / 24;
++    if (fh > 36) fh = 36;
++    if (fh < 12) fh = 12;
++    ph = fh * 2;
++    gap = fh * 3 / 4;
 +    big = ui_font_face(s_th.heading, fh, FW_SEMIBOLD);
-+    fine = ui_font(fh * 3 / 5 < 11 ? 11 : fh * 3 / 5, FW_NORMAL);
++    fine = ui_font(fh * 2 / 3 < 11 ? 11 : fh * 2 / 3, FW_NORMAL);
 +    oldf = (HFONT)SelectObject(s_ov.dc, big);
 +
-+    /* The wordmark, across the upper half; the game's name in text when the
-+     * exe carries no art. */
-+    SetRect(&r, cw / 10, ch / 10, cw - cw / 10, ch * 44 / 100);
++    SetRect(&r, cw / 8, ch * 12 / 100, cw - cw / 8, ch * 50 / 100);
 +    if (s_card.dc)
 +        art_draw(&s_card, &r);
 +    else
 +        ov_text(s_cfg.title, r, DT_CENTER, s_th.accent);
 +
-+    menu_w = fh * 12;
-+    top = ch * 52 / 100;
-+    if (s_cfg.title_fire) {
-+        /* The fire burns above the footer: the version, prompts and mark. */
-+        s_fire_base = ch - fh * 2 - fh / 4;
-+        if (s_mark.dc && ch - fh / 2 - ch / 9 - fh / 4 < s_fire_base)
-+            s_fire_base = ch - fh / 2 - ch / 9 - fh / 4;
++    /* The pills: each as wide as its label, the row centred. */
++    for (i = 0, total = 0; i < n; i++) {
++        const char *label;
++        char value[48], caps[64], both[64];
++        SIZE sz;
++        ov_item(rows[i], &label, value, sizeof value);
++        if (value[0])
++            snprintf(both, sizeof both, "%s: %s", label, value);
++        else
++            snprintf(both, sizeof both, "%s", label);
++        snprintf(labels[i], sizeof labels[i], "%s", th_heading(both, caps, sizeof caps));
++        GetTextExtentPoint32A(s_ov.dc, labels[i], (int)strlen(labels[i]), &sz);
++        widths[i] = sz.cx + fh * 2;
++        total += widths[i] + (i ? gap : 0);
 +    }
++    x = (cw - total) / 2;
++    y = ch * 60 / 100;
 +    s_ov.nhit = 0;
 +    s_ov.ntab_hit = 0;
 +    for (i = 0; i < n; i++) {
-+        const char *label;
-+        char value[48], caps[48];
 +        int sel = i == s_ov.sel;
-+        SetRect(&r, (cw - menu_w) / 2, top + row * i, (cw + menu_w) / 2, top + row * i + row * 4 / 5);
-+        if (sel) {
-+            RECT bar;
-+            ov_fill(&r, s_th.select);
-+            SetRect(&bar, r.left, r.top, r.left + fh / 6, r.bottom);
-+            ov_fill(&bar, s_th.accent);
-+        }
-+        ov_item(rows[i], &label, value, sizeof value);
-+        ov_text(th_heading(label, caps, sizeof caps), r, DT_CENTER,
-+                sel ? RGB(255, 255, 255) : s_th.dim);
++        SetRect(&r, x, y, x + widths[i], y + ph);
++        ui_pill(s_ov.dc, &r, sel ? s_th.accent : s_th.side,
++                sel ? s_th.accent : ov_mix(s_th.dim, s_th.side, 45));
++        ov_text(labels[i], r, DT_CENTER, sel ? RGB(255, 255, 255) : s_th.dim);
 +        s_ov.hit[s_ov.nhit++] = r;
++        x += widths[i] + gap;
 +    }
 +
 +    SelectObject(s_ov.dc, fine);
-+    SetRect(&r, fh, ch - fh * 2, cw / 2, ch - fh / 2);
++    /* Where the other ports and the support link are: one quiet line
++     * under the menu, on this screen only. */
++    SetRect(&r, 0, y + ph + fh, cw, y + ph + fh * 2);
++    ov_text("More ports and support: Settings > About", r, DT_CENTER, s_th.dim);
++
++    SetRect(&r, fh, ch - fh * 5 / 2, cw / 3, ch - fh);
 +    ov_text(s_launcher_version, r, DT_LEFT, s_th.dim);
 +    {
-+        int ph = fh * 9 / 10, x;
-+        SIZE sz;
-+        const char *k1 = s_ov.pad_prompts ? (xbox_InputPortIsPlayStation(0) ? "Cross" : "A") : "Enter";
-+        const char *k2 = s_ov.pad_prompts ? "D-pad" : "Up/Down";
-+        int w1, w2;
-+        GetTextExtentPoint32A(s_ov.dc, k1, (int)strlen(k1), &sz); w1 = sz.cx;
-+        GetTextExtentPoint32A(s_ov.dc, k2, (int)strlen(k2), &sz); w2 = sz.cx;
-+        GetTextExtentPoint32A(s_ov.dc, "SelectMove", 10, &sz);
-+        x = (cw - (w1 + w2 + sz.cx + ph * 4)) / 2;   /* centred: ov_prompt's spacing */
-+        x = ov_prompt(x, ch - fh * 2 + (fh * 3 / 2 - ph) / 2, ph, k1, "Select");
-+        ov_prompt(x, ch - fh * 2 + (fh * 3 / 2 - ph) / 2, ph, k2, "Move");
++        int gh = fh * 4 / 5, w;
++        w = ui_prompt_width(s_ov.dc, gh, mode, UI_BTN_OK, "Select")
++          + ui_prompt_width(s_ov.dc, gh, mode, UI_BTN_CHANGE, "Move") - gh;
++        x = (cw - w) / 2;
++        y = ch - fh * 5 / 2 + (fh * 3 / 2 - gh) / 2;
++        x = ui_prompt(s_ov.dc, x, y, gh, mode, UI_BTN_OK, "Select", s_th.text, s_th.dim);
++        ui_prompt(s_ov.dc, x, y, gh, mode, UI_BTN_CHANGE, "Move", s_th.text, s_th.dim);
 +    }
 +    if (s_mark.dc) {
-+        int mh = ch / 9;
++        int mh = ch / 12;
 +        SetRect(&r, cw - fh - mh * 3, ch - fh / 2 - mh, cw - fh, ch - fh / 2);
 +        art_draw(&s_mark, &r);
 +    }
@@ -23304,20 +22966,8 @@ index cee70c0..9c1f0a4 100644
 +
 +    if (cw < 1 || ch < 1)
 +        return 0;
-+    if (!s_ov.dirty && s_ov.dc && s_ov.w == cw && s_ov.h == ch) {
-+        /* Only the title fire moved: the page as last drawn, the fire anew. */
-+        if (s_fire_tick && s_launcher && s_cfg.title_fire && s_page
-+            && s_page_w == cw && s_page_h == ch) {
-+            s_fire_tick = 0;
-+            memcpy(s_ov.bits, s_page, (size_t)cw * ch * 4);
-+            fb_fire_frame(s_ov.bits, cw, ch, s_fire_base, s_fire_hole.left, s_fire_hole.top,
-+                          s_fire_hole.right, s_fire_hole.bottom);
-+            for (k = 0; k < cw * ch; k++)
-+                s_ov.bits[k] |= 0xFF000000u;
-+            return 1;
-+        }
++    if (!s_ov.dirty && s_ov.dc && s_ov.w == cw && s_ov.h == ch)
 +        return 0;
-+    }
 +    if (!s_ov.dc || s_ov.w != cw || s_ov.h != ch) {
 +        BITMAPINFO bi;
 +        if (s_ov.dc) {
@@ -23356,8 +23006,12 @@ index cee70c0..9c1f0a4 100644
 +    theme_load();
 +    logo_load();
 +    {
-+        int across = 32 + (s_logo.dc ? 15 : 0) + 2;
-+        int by_h = ch * 2 / (3 * ov_max_rows() + 24), by_w = cw / across;
++        /* in tenths of a text height: the list, then the title, footer and margins;
++         * at least the sidebar's logo and categories */
++        int need = ov_list_max_h(15, 12) + 70, side = 69 + 17 * PG_COUNT + 30;
++        int by_h, by_w = cw / (48 + 2);
++        if (need < side) need = side;
++        by_h = ch * 10 / (need + 10);
 +        fh = by_h < by_w ? by_h : by_w;
 +        if (fh > ch / 36) fh = ch / 36;
 +        if (fh < 10) fh = 10;
@@ -23372,8 +23026,6 @@ index cee70c0..9c1f0a4 100644
 +        RECT all;
 +        SetRect(&all, 0, 0, cw, ch);
 +        ov_fill(&all, RGB(0, 0, 0));
-+        s_fire_base = ch;                   /* the card puts it above its footer */
-+        SetRectEmpty(&s_fire_hole);
 +        if (s_launcher == LAUNCHER_CARD)
 +            launcher_card(cw, ch);
 +    } else if (s_cfg.fps_counter && s_ov.fps[0]) {
@@ -23390,76 +23042,92 @@ index cee70c0..9c1f0a4 100644
 +    }
 +
 +    if (s_ov_open || s_launcher == LAUNCHER_SETTINGS) {
-+        int row = fh * 3 / 2, pad = fh, lw = s_logo.dc ? fh * 15 : 0;
-+        int pw = fh * 32 + lw, ph, i, ml, top, tab_y, tab_h = fh * 2, help_h = fh * 5 / 2;
-+        int nmax = ov_max_rows(), bar = fh / 5 < 2 ? 2 : fh / 5;
++        /* The settings: the categories down the left under the logo, the
++         * category's options in the middle under small group headings, and
++         * the selected option's description on the right. */
++        int row = fh * 3 / 2, hrow = fh * 7 / 4, pad = fh, bar = fh / 5 < 2 ? 2 : fh / 5;
++        int sw = fh * 11, lwid = fh * 24, dw = fh * 13, pw, ph, i, y, foot_h = fh * 2;
++        int listh = ov_list_max_h(row, hrow), mode = ov_mode(), cur = n ? rows[s_ov.sel] : -1;
++        const char *last = NULL;
 +        char caps[96];
-+        HFONT tabf = ui_font_face(s_th.heading, fh, FW_SEMIBOLD);
++        HFONT tabf = ui_font_face(s_th.heading, fh * 21 / 20, FW_SEMIBOLD);
++        HFONT headf = ui_font_face(s_th.heading, fh * 3 / 2, FW_SEMIBOLD);
++        HFONT grpf = ui_font_face(s_th.heading, fh * 3 / 4, FW_SEMIBOLD);
 +        HFONT finef = ui_font(fh * 7 / 8, FW_NORMAL);
-+        RECT p, r;
-+        if (pw > cw - fh) pw = cw - fh;
-+        ph = bar + row * 3 / 2 + tab_h + pad / 2 + row * nmax + pad / 2 + help_h + row * 3 / 2;
++        RECT p, side, desc, r;
++
++        pw = sw + lwid + dw;
++        if (pw > cw - fh) {
++            dw -= pw - (cw - fh);
++            if (dw < fh * 8)
++                dw = fh * 8;
++            pw = sw + lwid + dw;
++        }
++        ph = bar + pad + row * 2 + listh + foot_h + pad / 2;
++        if (ph < bar + pad + sw * 5 / 8 + row * 11 / 10 * PG_COUNT + row * 2)
++            ph = bar + pad + sw * 5 / 8 + row * 11 / 10 * PG_COUNT + row * 2;
 +        SetRect(&p, (cw - pw) / 2, (ch - ph) / 2, (cw + pw) / 2, (ch - ph) / 2 + ph);
 +        ov_fill(&p, s_th.panel);
-+        if (s_launcher)
-+            s_fire_hole = p;
-+
-+        /* The logo, on its own ground like the art itself, scaled to its column. */
-+        if (lw) {
-+            RECT box;
-+            SetRect(&r, p.left, p.top, p.left + lw, p.bottom);
-+            ov_fill(&r, s_th.side);
-+            SetRect(&box, r.left + pad, r.top + pad, r.right - pad, r.bottom - pad);
-+            art_draw(&s_logo, &box);
-+        }
-+        ml = p.left + lw;                               /* the menu's left edge */
 +        SetRect(&r, p.left, p.top, p.right, p.top + bar);
 +        ov_fill(&r, s_th.accent);
 +
-+        SelectObject(s_ov.dc, bold);
-+        SetRect(&r, ml + pad, p.top + bar, p.right - pad, p.top + bar + row * 3 / 2);
-+        {
-+            char t[96];
-+            if (lw)                                     /* the logo names it */
-+                snprintf(t, sizeof t, "Settings");
-+            else
-+                snprintf(t, sizeof t, "%s settings", s_cfg.title);
-+            ov_text(th_heading(t, caps, sizeof caps), r, DT_LEFT, RGB(255, 255, 255));
++        /* The sidebar: the logo, then the categories. */
++        SetRect(&side, p.left, p.top + bar, p.left + sw, p.bottom);
++        ov_fill(&side, s_th.side);
++        SetRect(&r, side.left + pad, side.top + pad, side.right - pad, side.top + pad + sw * 5 / 8 - pad);
++        if (s_logo.dc) {
++            art_draw(&s_logo, &r);
++        } else {
++            SelectObject(s_ov.dc, headf);
++            ov_text(th_heading(s_cfg.title, caps, sizeof caps), r, DT_CENTER, s_th.accent);
 +        }
-+
-+        /* The tabs, each as wide as its name, the current one underlined;
-+         * the bumpers or Q/E that switch them are shown at the ends. */
-+        tab_y = p.top + bar + row * 3 / 2;
 +        SelectObject(s_ov.dc, tabf);
-+        {
-+            int x = ml + pad;
-+            s_ov.ntab_hit = 0;
-+            for (i = 0; i < PG_COUNT; i++) {
-+                const char *name = th_heading(s_page_names[i], caps, sizeof caps);
-+                SIZE sz;
-+                int cur = i == s_ov.page;
-+                GetTextExtentPoint32A(s_ov.dc, name, (int)strlen(name), &sz);
-+                SetRect(&r, x, tab_y, x + sz.cx + pad, tab_y + tab_h);
-+                if (cur)
-+                    ov_line(r.left, r.right, r.bottom - bar, bar, s_th.accent);
-+                ov_text(name, r, DT_CENTER, cur ? RGB(255, 255, 255) : s_th.dim);
-+                s_ov.tab_hit[s_ov.ntab_hit++] = r;
-+                x = r.right + pad / 2;
++        y = side.top + pad + sw * 5 / 8;
++        s_ov.ntab_hit = 0;
++        for (i = 0; i < PG_COUNT; i++) {
++            int on = i == s_ov.page;
++            RECT t;
++            SetRect(&r, side.left, y, side.right, y + row);
++            if (on) {
++                RECT edge;
++                ov_fill(&r, s_th.select);
++                SetRect(&edge, r.left, r.top, r.left + bar + 1, r.bottom);
++                ov_fill(&edge, s_th.accent);
 +            }
-+            SelectObject(s_ov.dc, finef);
-+            SetRect(&r, x, tab_y, p.right - pad, tab_y + tab_h);
-+            ov_text(!s_ov.pad_prompts ? "Q / E" : xbox_InputPortIsPlayStation(0) ? "L1 / R1" : "LB / RB",
-+                    r, DT_RIGHT, s_th.dim);
++            t = r;
++            t.left += pad;
++            ov_text(th_heading(s_page_names[i], caps, sizeof caps), t, DT_LEFT,
++                    on ? RGB(255, 255, 255) : s_th.dim);
++            s_ov.tab_hit[s_ov.ntab_hit++] = r;
++            y += row * 11 / 10;
 +        }
-+        ov_line(ml + pad, p.right - pad, tab_y + tab_h, 1, s_th.dim);
-+        SelectObject(s_ov.dc, font);
++        SelectObject(s_ov.dc, finef);
++        {
++            int gh = fh, gy = side.bottom - pad - gh, x = side.left + pad;
++            x = ui_prompt(s_ov.dc, x, gy, gh, mode, UI_BTN_LB, "", s_th.text, s_th.dim) - gh + gh / 4;
++            ui_prompt(s_ov.dc, x, gy, gh, mode, UI_BTN_RB, "Category", s_th.text, s_th.dim);
++        }
 +
-+        top = tab_y + tab_h + pad / 2;
++        /* The category's name, then its options. */
++        SelectObject(s_ov.dc, headf);
++        SetRect(&r, side.right + pad, p.top + bar + pad / 2, side.right + lwid - pad / 2, p.top + bar + pad / 2 + row * 3 / 2);
++        ov_text(th_heading(s_page_names[s_ov.page], caps, sizeof caps), r, DT_LEFT, RGB(255, 255, 255));
++        y = p.top + bar + pad / 2 + row * 2;
 +        for (i = 0; i < n; i++) {
-+            const char *label;
++            const char *label, *g = ov_group(rows[i]);
 +            char value[48], shown[64];
 +            int sel = i == s_ov.sel;
-+            SetRect(&r, ml + pad / 2, top + row * i, p.right - pad / 2, top + row * (i + 1));
++            float frac;
++            RECT t;
++            if (g && (!last || strcmp(g, last))) {
++                SelectObject(s_ov.dc, grpf);
++                SetRect(&r, side.right + pad, y + hrow / 3, side.right + lwid - pad / 2, y + hrow - fh / 8);
++                ov_text(th_heading(g, caps, sizeof caps), r, DT_LEFT | DT_BOTTOM, s_th.accent);
++                y += hrow;
++                last = g;
++            }
++            SelectObject(s_ov.dc, font);
++            SetRect(&r, side.right + pad / 2, y, side.right + lwid - pad / 2, y + row);
 +            s_ov.hit[s_ov.nhit++] = r;
 +            if (sel) {
 +                RECT edge;
@@ -23468,71 +23136,69 @@ index cee70c0..9c1f0a4 100644
 +                ov_fill(&edge, s_th.accent);
 +            }
 +            ov_item(rows[i], &label, value, sizeof value);
-+            r.left += pad / 2; r.right -= pad / 2;
-+            ov_text(label, r, DT_LEFT, sel ? RGB(255, 255, 255)
++            t = r;
++            t.left += pad / 2;
++            t.right -= pad / 2;
++            ov_text(label, t, DT_LEFT, sel ? RGB(255, 255, 255)
 +                    : rows[i] == OV_RESTART ? s_th.hot : s_th.text);
-+            if (value[0]) {
-+                snprintf(shown, sizeof shown, sel ? "<  %s  >" : "%s", value);
-+                ov_text(shown, r, DT_RIGHT, sel ? s_th.hot : s_th.value);
++            if (ov_slider(rows[i], value, &frac)) {
++                int vw = fh * 3, bh = fh * 3 / 4;
++                SetRect(&r, t.right - vw, t.top, t.right, t.bottom);
++                ov_text(value, r, DT_RIGHT, sel ? s_th.hot : s_th.value);
++                SetRect(&r, t.right - vw - fh * 7, t.top + (row - bh) / 2, t.right - vw - fh / 2, t.top + (row - bh) / 2 + bh);
++                ui_slider(s_ov.dc, &r, frac, s_th.accent, ov_mix(s_th.dim, s_th.panel, 35));
++            } else if (ov_toggle(rows[i], value)) {
++                int sh = fh * 9 / 10;
++                SetRect(&r, t.right - sh * 2, t.top + (row - sh) / 2, t.right, t.top + (row - sh) / 2 + sh);
++                ui_switch(s_ov.dc, &r, value[1] == 'n', s_th.accent, ov_mix(s_th.dim, s_th.panel, 35));
++            } else if (value[0]) {
++                int arrows = sel && !(rows[i] >= OV_ABOUT0 && rows[i] <= OV_ABOUTLAST);
++                snprintf(shown, sizeof shown, arrows ? "\x8B  %s  \x9B" : "%s", value);
++                ov_text(shown, t, DT_RIGHT, sel ? s_th.hot : s_th.value);
 +            }
++            y += row;
 +        }
 +
-+        /* The selected row's description, under the tallest tab's rows so
-+         * it stays put between tabs. */
-+        top += row * nmax + pad / 2;
-+        ov_line(ml + pad, p.right - pad, top, 1, s_th.dim);
-+        SelectObject(s_ov.dc, finef);
-+        {
-+            const char *help = n ? ov_help(rows[s_ov.sel]) : NULL;
++        /* The description: the selected option's name and what it does. */
++        SetRect(&desc, p.right - dw, p.top + bar, p.right, p.bottom - foot_h);
++        ov_fill(&desc, ov_mix(RGB(255, 255, 255), s_th.panel, 4));
++        if (cur >= 0) {
++            const char *label, *help = ov_help(cur);
++            char value[48];
++            ov_item(cur, &label, value, sizeof value);
++            SelectObject(s_ov.dc, tabf);
++            SetRect(&r, desc.left + pad, desc.top + pad, desc.right - pad, desc.top + pad + row);
++            ov_text(th_heading(label, caps, sizeof caps), r, DT_LEFT | DT_END_ELLIPSIS, RGB(255, 255, 255));
 +            if (help) {
-+                SetRect(&r, ml + pad, top + pad / 3, p.right - pad, top + help_h);
++                SelectObject(s_ov.dc, finef);
++                SetRect(&r, desc.left + pad, desc.top + pad + row * 3 / 2, desc.right - pad, desc.bottom - pad);
 +                SetTextColor(s_ov.dc, s_th.dim);
-+                DrawTextA(s_ov.dc, help, -1, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
++                DrawTextA(s_ov.dc, help, -1, &r, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
 +            }
 +        }
 +
 +        /* The footer: a status line for a few seconds, else the prompts. */
-+        top += help_h;
++        SelectObject(s_ov.dc, finef);
++        ov_line(side.right, p.right, p.bottom - foot_h, 1, ov_mix(s_th.dim, s_th.panel, 30));
 +        if ((LONG)(s_ov.status_until - GetTickCount()) > 0) {
-+            SetRect(&r, ml + pad, top, p.right - pad, p.bottom - pad / 3);
++            SetRect(&r, side.right + pad, p.bottom - foot_h, p.right - pad, p.bottom);
 +            ov_text(s_ov.status, r, DT_LEFT | DT_END_ELLIPSIS, RGB(140, 255, 140));
 +        } else {
-+            int h = fh * 6 / 5, y = top + (p.bottom - top - h) / 2, x = ml + pad;
++            int h = fh, y0 = p.bottom - foot_h + (foot_h - h) / 2, x = side.right + pad;
 +            const char *back = s_launcher ? "Back" : "Close";
-+            if (s_ov.pad_prompts) {
-+                int ps = xbox_InputPortIsPlayStation(0);
-+                x = ov_prompt(x, y, h, ps ? "Cross" : "A", "Select");
-+                x = ov_prompt(x, y, h, "D-pad", "Change");
-+                ov_prompt(x, y, h, ps ? "Circle" : "B", back);
-+            } else {
-+                x = ov_prompt(x, y, h, "Enter", "Select");
-+                x = ov_prompt(x, y, h, "Left/Right", "Change");
-+                ov_prompt(x, y, h, "Esc", back);
-+            }
++            x = ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_OK, "Select", s_th.text, s_th.dim);
++            if (s_ov.page != PG_ABOUT)
++                x = ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_CHANGE, "Change", s_th.text, s_th.dim);
++            ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_BACK, back, s_th.text, s_th.dim);
 +        }
 +        SelectObject(s_ov.dc, font);
 +        DeleteObject(tabf);
++        DeleteObject(headf);
++        DeleteObject(grpf);
 +        DeleteObject(finef);
 +        s_ov.rects[s_ov.nrects++] = p;
 +    }
 +    GdiFlush();
-+    /* The title fire burns in what the page left black. The page is kept
-+     * first, so the fire's next frames only copy it back. */
-+    if (s_launcher && s_cfg.title_fire) {
-+        if (s_page_w != cw || s_page_h != ch || !s_page) {
-+            uint32_t *pg = (uint32_t *)realloc(s_page, (size_t)cw * ch * 4);
-+            if (pg) {
-+                s_page = pg;
-+                s_page_w = cw;
-+                s_page_h = ch;
-+            }
-+        }
-+        if (s_page && s_page_w == cw && s_page_h == ch)
-+            memcpy(s_page, s_ov.bits, (size_t)cw * ch * 4);
-+        fb_fire_frame(s_ov.bits, cw, ch, s_fire_base, s_fire_hole.left, s_fire_hole.top,
-+                      s_fire_hole.right, s_fire_hole.bottom);
-+        s_fire_tick = 0;
-+    }
 +    SelectObject(s_ov.dc, oldf);
 +    DeleteObject(font);
 +    DeleteObject(bold);
@@ -25290,8 +24956,8 @@ index cee70c0..9c1f0a4 100644
 +
 +    GetClientRect(hwnd, &cr);
 +    /* The launcher covers the whole window: painted alone, so the frame
-+     * under it never shows between the two (the title fire redraws it 30
-+     * times a second, and that flickered). */
++     * under it never shows between the two (redrawn underneath, that
++     * flickered). */
 +    if (s_launcher && ov_visible()) {
 +        ov_prepare(cr.right, cr.bottom);
 +        if (s_ov.dc)
@@ -25456,18 +25122,6 @@ index cee70c0..9c1f0a4 100644
 +                ov_key(hwnd, (int)k);
 +            ov_poll_pad(hwnd);
 +            display_keep_tick(hwnd);
-+            /* The title fire: a new picture 30 times a second. */
-+            if (s_launcher && s_cfg.title_fire) {
-+                static LARGE_INTEGER freq, last;
-+                LARGE_INTEGER now;
-+                if (!freq.QuadPart)
-+                    QueryPerformanceFrequency(&freq);
-+                QueryPerformanceCounter(&now);
-+                if (now.QuadPart - last.QuadPart >= freq.QuadPart / 30) {
-+                    last = now;
-+                    s_fire_tick = 1;
-+                }
-+            }
 +            if (s_ov_open && s_ov.status_until
 +                && (LONG)(s_ov.status_until - GetTickCount()) <= 0) {
 +                s_ov.status_until = 0;          /* back to the key hints */
@@ -25568,7 +25222,7 @@ index cee70c0..9c1f0a4 100644
 +            }
 +        }
 +        fresh = fg_on || (gpu_live ? gpu_new : s_flips != last_flips) || grid_repeat
-+                || resized || s_ov.dirty || s_fire_tick
++                || resized || s_ov.dirty
 +                || xbox_PvideoChangeCount() != last_pvideo  /* a movie frame */
 +                || s_present_idx < 0 || GetTickCount() - last_draw >= 100;
 +        if (have && fresh) {
@@ -25741,15 +25395,15 @@ index cee70c0..9c1f0a4 100644
 +    cfg_load_once();
 +    if (!getenv("RECOMP_FB_WINDOW") || s_fb_running)
 +        return;
-+    snprintf(s_launcher_version, sizeof s_launcher_version, "%s %s",
-+             s_cfg.title, version ? version : "");
++    snprintf(s_launcher_version, sizeof s_launcher_version, "%s  \xB7  %s",
++             fb_about_name(s_cfg.title), version ? version : "");
++    snprintf(s_about_version, sizeof s_about_version, "%s", version ? version : "");
 +    s_launcher_play = CreateEventA(NULL, TRUE, FALSE, NULL);
 +    if (!s_launcher_play)
 +        return;
 +    s_launcher_used = 1;
 +    s_ov.sel = 0;
 +    s_ov.dirty = 1;
-+    fb_fire_reset();
 +    InterlockedExchange(&s_launcher, LAUNCHER_CARD);
 +    fprintf(stderr, "  [FBWIN] launcher: title card\n");
 +    xbox_FramebufferWindowStart();
@@ -26288,6 +25942,342 @@ index 0000000..450586d
 +#endif
 +
 +#endif /* FB_SHADER_H */
+diff --git a/src/video/fb_ui.c b/src/video/fb_ui.c
+new file mode 100644
+index 0000000..f3a6224
+--- /dev/null
++++ b/src/video/fb_ui.c
+@@ -0,0 +1,283 @@
++/* fb_ui.c - see fb_ui.h. GDI+ through its flat C API, declared here (the
++ * SDK's headers for it are C++ only); gdiplus.dll is part of Windows.
++ *
++ * The button glyphs are drawn shapes, not fonts or images: Xbox's face
++ * buttons as filled circles in their colours with the letter, and
++ * PlayStation's as dark circles holding the coloured cross, circle, square
++ * or triangle. Bumpers are rounded tabs, the d-pad a plus. */
++#include "fb_ui.h"
++
++#include <stdio.h>
++#include <string.h>
++
++typedef struct { float X, Y; } UiPointF;
++typedef struct {
++    UINT32 GdiplusVersion;
++    void  *DebugEventCallback;
++    BOOL   SuppressBackgroundThread;
++    BOOL   SuppressExternalCodecs;
++} UiGdipStartup;
++
++#define GDIPAPI __stdcall
++int GDIPAPI GdiplusStartup(ULONG_PTR *token, const UiGdipStartup *in, void *out);
++int GDIPAPI GdipCreateFromHDC(HDC dc, void **g);
++int GDIPAPI GdipDeleteGraphics(void *g);
++int GDIPAPI GdipSetSmoothingMode(void *g, int mode);
++int GDIPAPI GdipSetPixelOffsetMode(void *g, int mode);
++int GDIPAPI GdipCreateSolidFill(DWORD argb, void **brush);
++int GDIPAPI GdipDeleteBrush(void *brush);
++int GDIPAPI GdipFillEllipse(void *g, void *brush, float x, float y, float w, float h);
++int GDIPAPI GdipFillRectangle(void *g, void *brush, float x, float y, float w, float h);
++int GDIPAPI GdipFillPolygon(void *g, void *brush, const UiPointF *pts, int n, int fill_mode);
++int GDIPAPI GdipCreatePen1(DWORD argb, float width, int unit, void **pen);
++int GDIPAPI GdipDeletePen(void *pen);
++int GDIPAPI GdipSetPenStartCap(void *pen, int cap);
++int GDIPAPI GdipSetPenEndCap(void *pen, int cap);
++int GDIPAPI GdipSetPenLineJoin(void *pen, int join);
++int GDIPAPI GdipDrawEllipse(void *g, void *pen, float x, float y, float w, float h);
++int GDIPAPI GdipDrawRectangle(void *g, void *pen, float x, float y, float w, float h);
++int GDIPAPI GdipDrawLine(void *g, void *pen, float x0, float y0, float x1, float y1);
++int GDIPAPI GdipDrawPolygon(void *g, void *pen, const UiPointF *pts, int n);
++int GDIPAPI GdipDrawArc(void *g, void *pen, float x, float y, float w, float h, float a0, float sweep);
++
++#define ARGB(c) (0xFF000000u | ((DWORD)GetRValue(c) << 16) | ((DWORD)GetGValue(c) << 8) | GetBValue(c))
++
++static void *gfx(HDC dc)
++{
++    static ULONG_PTR token;
++    void *g = NULL;
++    if (!token) {
++        UiGdipStartup in = { 1, NULL, FALSE, FALSE };
++        if (GdiplusStartup(&token, &in, NULL) != 0) {
++            token = 1;              /* don't try again; draw nothing */
++            return NULL;
++        }
++    }
++    if (GdipCreateFromHDC(dc, &g) != 0)
++        return NULL;
++    GdipSetSmoothingMode(g, 4);     /* anti-aliased */
++    GdipSetPixelOffsetMode(g, 2);   /* half-pixel: crisp edges */
++    return g;
++}
++
++static void fill_ellipse(void *g, COLORREF c, float x, float y, float w, float h)
++{
++    void *b;
++    if (GdipCreateSolidFill(ARGB(c), &b) == 0) {
++        GdipFillEllipse(g, b, x, y, w, h);
++        GdipDeleteBrush(b);
++    }
++}
++
++static void fill_rect(void *g, COLORREF c, float x, float y, float w, float h)
++{
++    void *b;
++    if (GdipCreateSolidFill(ARGB(c), &b) == 0) {
++        GdipFillRectangle(g, b, x, y, w, h);
++        GdipDeleteBrush(b);
++    }
++}
++
++/* A pill: a rectangle with round ends, filled. */
++static void fill_pill(void *g, COLORREF c, float x, float y, float w, float h)
++{
++    float r = h / 2;
++    if (w < h) w = h;
++    fill_ellipse(g, c, x, y, h, h);
++    fill_ellipse(g, c, x + w - h, y, h, h);
++    fill_rect(g, c, x + r, y, w - h, h);
++}
++
++static void *pen(COLORREF c, float width)
++{
++    void *p = NULL;
++    if (GdipCreatePen1(ARGB(c), width, 0, &p) == 0) {
++        GdipSetPenStartCap(p, 2);   /* round */
++        GdipSetPenEndCap(p, 2);
++        GdipSetPenLineJoin(p, 2);
++    }
++    return p;
++}
++
++static void text_in(HDC dc, const char *s, int x0, int y0, int x1, int y1, COLORREF c)
++{
++    RECT r;
++    SetRect(&r, x0, y0, x1, y1);
++    SetTextColor(dc, c);
++    DrawTextA(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
++}
++
++static int text_w(HDC dc, const char *s)
++{
++    SIZE sz;
++    GetTextExtentPoint32A(dc, s, (int)strlen(s), &sz);
++    return sz.cx;
++}
++
++static const char *key_name(int btn)
++{
++    switch (btn) {
++    case UI_BTN_OK:     return "Enter";
++    case UI_BTN_BACK:   return "Esc";
++    case UI_BTN_X:      return "R";
++    case UI_BTN_Y:      return "Tab";
++    case UI_BTN_LB:     return "Q";
++    case UI_BTN_RB:     return "E";
++    case UI_BTN_UPDOWN: return "Up/Down";
++    case UI_BTN_CHANGE: return "Left/Right";
++    default:            return "Arrows";
++    }
++}
++
++/* The glyph's width for height h. */
++static int glyph_w(HDC dc, int h, int mode, int btn)
++{
++    if (mode == UI_KEYS)
++        return text_w(dc, key_name(btn)) + h * 2 / 3;
++    if (btn == UI_BTN_LB || btn == UI_BTN_RB)
++        return h * 8 / 5;
++    return h;
++}
++
++static void glyph(HDC dc, int x, int y, int h, int mode, int btn, COLORREF text, COLORREF dim)
++{
++    void *g;
++    float fx = (float)x, fy = (float)y, fh = (float)h;
++    if (mode == UI_KEYS) {
++        int w = glyph_w(dc, h, mode, btn);
++        void *p;
++        if ((g = gfx(dc)) != NULL) {
++            if ((p = pen(dim, h > 30 ? 2.0f : 1.2f)) != NULL) {
++                float r = fh / 3, x1 = fx + w - 1, y1 = fy + fh - 1;
++                /* a rounded keycap */
++                GdipDrawArc(g, p, fx, fy, r * 2, r * 2, 180, 90);
++                GdipDrawArc(g, p, x1 - r * 2, fy, r * 2, r * 2, 270, 90);
++                GdipDrawArc(g, p, x1 - r * 2, y1 - r * 2, r * 2, r * 2, 0, 90);
++                GdipDrawArc(g, p, fx, y1 - r * 2, r * 2, r * 2, 90, 90);
++                GdipDrawLine(g, p, fx + r, fy, x1 - r, fy);
++                GdipDrawLine(g, p, fx + r, y1, x1 - r, y1);
++                GdipDrawLine(g, p, fx, fy + r, fx, y1 - r);
++                GdipDrawLine(g, p, x1, fy + r, x1, y1 - r);
++                GdipDeletePen(p);
++            }
++            GdipDeleteGraphics(g);
++        }
++        text_in(dc, key_name(btn), x, y, x + w, y + h, text);
++        return;
++    }
++    if (!(g = gfx(dc)))
++        return;
++    if (btn == UI_BTN_LB || btn == UI_BTN_RB) {
++        int w = glyph_w(dc, h, mode, btn);
++        fill_pill(g, RGB(58, 58, 66), fx, fy + fh * 0.12f, (float)w, fh * 0.76f);
++        GdipDeleteGraphics(g);
++        text_in(dc, mode == UI_PS ? (btn == UI_BTN_LB ? "L1" : "R1") : (btn == UI_BTN_LB ? "LB" : "RB"),
++                x, y, x + w, y + h, RGB(235, 235, 240));
++        return;
++    }
++    if (btn == UI_BTN_MOVE || btn == UI_BTN_UPDOWN || btn == UI_BTN_CHANGE) {
++        /* a d-pad: a plus, the arms used lit */
++        float c = fh / 2, a = fh * 0.30f, t = fh * 0.17f;
++        COLORREF lit = RGB(235, 235, 240), off = RGB(90, 90, 98);
++        fill_rect(g, off, fx + c - a - t / 2, fy + c - t / 2, a * 2 + t, t);
++        fill_rect(g, off, fx + c - t / 2, fy + c - a - t / 2, t, a * 2 + t);
++        if (btn != UI_BTN_CHANGE)
++            fill_rect(g, lit, fx + c - t / 2, fy + c - a - t / 2, t, a * 2 + t);
++        if (btn != UI_BTN_UPDOWN)
++            fill_rect(g, lit, fx + c - a - t / 2, fy + c - t / 2, a * 2 + t, t);
++        GdipDeleteGraphics(g);
++        return;
++    }
++    if (mode == UI_XBOX) {
++        static const COLORREF col[4] = { RGB(16, 124, 16), RGB(232, 17, 35), RGB(0, 120, 215), RGB(216, 160, 0) };
++        static const char *const let[4] = { "A", "B", "X", "Y" };
++        fill_ellipse(g, col[btn], fx, fy, fh, fh);
++        GdipDeleteGraphics(g);
++        text_in(dc, let[btn], x, y, x + h, y + h, RGB(255, 255, 255));
++        return;
++    }
++    {   /* PlayStation: the shape in its colour on a dark button */
++        static const COLORREF col[4] = { RGB(91, 143, 230), RGB(232, 80, 110), RGB(224, 122, 192), RGB(63, 179, 154) };
++        float c = fh / 2, s = fh * 0.24f, w = fh > 30 ? fh / 11 : fh / 9;
++        void *p = pen(col[btn], w);
++        fill_ellipse(g, RGB(40, 40, 46), fx, fy, fh, fh);
++        if (p) {
++            if (btn == UI_BTN_OK) {
++                GdipDrawLine(g, p, fx + c - s, fy + c - s, fx + c + s, fy + c + s);
++                GdipDrawLine(g, p, fx + c - s, fy + c + s, fx + c + s, fy + c - s);
++            } else if (btn == UI_BTN_BACK) {
++                GdipDrawEllipse(g, p, fx + c - s, fy + c - s, s * 2, s * 2);
++            } else if (btn == UI_BTN_X) {
++                GdipDrawRectangle(g, p, fx + c - s * 0.9f, fy + c - s * 0.9f, s * 1.8f, s * 1.8f);
++            } else {
++                UiPointF t[3] = { { fx + c, fy + c - s * 1.05f }, { fx + c + s * 1.1f, fy + c + s * 0.8f },
++                                  { fx + c - s * 1.1f, fy + c + s * 0.8f } };
++                GdipDrawPolygon(g, p, t, 3);
++            }
++            GdipDeletePen(p);
++        }
++        GdipDeleteGraphics(g);
++    }
++}
++
++int ui_prompt_width(HDC dc, int h, int mode, int btn, const char *what)
++{
++    return glyph_w(dc, h, mode, btn) + h / 3 + text_w(dc, what) + h;
++}
++
++int ui_prompt(HDC dc, int x, int y, int h, int mode, int btn, const char *what,
++              COLORREF text, COLORREF dim)
++{
++    int w = glyph_w(dc, h, mode, btn), tw = text_w(dc, what);
++    RECT r;
++    glyph(dc, x, y, h, mode, btn, text, dim);
++    SetRect(&r, x + w + h / 3, y, x + w + h / 3 + tw, y + h);
++    SetTextColor(dc, dim);
++    DrawTextA(dc, what, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
++    return r.right + h;
++}
++
++void ui_pill(HDC dc, const RECT *r, COLORREF fill, COLORREF line)
++{
++    void *g = gfx(dc), *p;
++    float x = (float)r->left, y = (float)r->top, w = (float)(r->right - r->left - 1), h = (float)(r->bottom - r->top - 1);
++    if (!g)
++        return;
++    fill_pill(g, fill, x, y, w + 1, h + 1);
++    if (line != fill && (p = pen(line, h > 40 ? 2.0f : 1.2f)) != NULL) {
++        GdipDrawArc(g, p, x, y, h, h, 90, 180);
++        GdipDrawArc(g, p, x + w - h, y, h, h, 270, 180);
++        GdipDrawLine(g, p, x + h / 2, y, x + w - h / 2, y);
++        GdipDrawLine(g, p, x + h / 2, y + h, x + w - h / 2, y + h);
++        GdipDeletePen(p);
++    }
++    GdipDeleteGraphics(g);
++}
++
++void ui_switch(HDC dc, const RECT *r, int on, COLORREF accent, COLORREF off)
++{
++    void *g = gfx(dc);
++    float h = (float)(r->bottom - r->top), w = (float)(r->right - r->left), k = h * 0.16f;
++    if (!g)
++        return;
++    fill_pill(g, on ? accent : off, (float)r->left, (float)r->top, w, h);
++    fill_ellipse(g, on ? RGB(255, 255, 255) : RGB(150, 150, 158),
++                 on ? r->right - h + k : r->left + k, r->top + k, h - k * 2, h - k * 2);
++    GdipDeleteGraphics(g);
++}
++
++void ui_slider(HDC dc, const RECT *r, float frac, COLORREF accent, COLORREF track)
++{
++    void *g = gfx(dc);
++    float h = (float)(r->bottom - r->top), w = (float)(r->right - r->left);
++    float y = r->top + h / 2, t = h * 0.22f < 2 ? 2 : h * 0.22f, k = h * 0.62f;
++    if (!g)
++        return;
++    if (frac < 0) frac = 0;
++    if (frac > 1) frac = 1;
++    fill_pill(g, track, (float)r->left, y - t / 2, w, t);
++    if (frac > 0)
++        fill_pill(g, accent, (float)r->left, y - t / 2, w * frac < t ? t : w * frac, t);
++    fill_ellipse(g, RGB(255, 255, 255), r->left + (w - k) * frac, y - k / 2, k, k);
++    GdipDeleteGraphics(g);
++}
+diff --git a/src/video/fb_ui.h b/src/video/fb_ui.h
+new file mode 100644
+index 0000000..09cac62
+--- /dev/null
++++ b/src/video/fb_ui.h
+@@ -0,0 +1,41 @@
++/* fb_ui.h - the menus' drawn controls (fb_present.c): controller button
++ * glyphs, keycaps, on/off switches and slider bars, anti-aliased with
++ * GDI+ into the overlay's DIB. The same in every AsukaNeo port. */
++#ifndef FB_UI_H
++#define FB_UI_H
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Which prompts to draw: the keyboard's keys, or an Xbox or PlayStation
++ * pad's buttons, following whatever was used last. */
++enum { UI_KEYS, UI_XBOX, UI_PS };
++
++/* What a prompt is for, drawn as each input device names it. */
++enum { UI_BTN_OK, UI_BTN_BACK, UI_BTN_X, UI_BTN_Y, UI_BTN_LB, UI_BTN_RB,
++       UI_BTN_MOVE, UI_BTN_UPDOWN, UI_BTN_CHANGE };
++
++/* One prompt at (x, y), h tall, then its label in colour dim: a coloured
++ * button, or a keycap with the key's name. Returns the x after it. */
++int ui_prompt(HDC dc, int x, int y, int h, int mode, int btn, const char *what,
++              COLORREF text, COLORREF dim);
++/* The width ui_prompt would take, for centring. */
++int ui_prompt_width(HDC dc, int h, int mode, int btn, const char *what);
++
++/* A pill button filling r: filled with fill, outlined in line. */
++void ui_pill(HDC dc, const RECT *r, COLORREF fill, COLORREF line);
++/* An on/off switch filling r (a pill twice as wide as tall). */
++void ui_switch(HDC dc, const RECT *r, int on, COLORREF accent, COLORREF off);
++/* A slider bar in r, frac (0..1) of it in accent. */
++void ui_slider(HDC dc, const RECT *r, float frac, COLORREF accent, COLORREF track);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
 diff --git a/src/video/fsr/LICENSE.txt b/src/video/fsr/LICENSE.txt
 new file mode 100644
 index 0000000..324cba5

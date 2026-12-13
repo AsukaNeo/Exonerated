@@ -8,9 +8,6 @@ widescreen included, since the game hasn't started yet. It's saved to
 `exonerated.ini` when you back out. Arrow keys or d-pad plus Enter or A work,
 and so does the mouse.
 
-A pixel fire burns along the bottom of the card and its settings screen.
-"Title fire" on the System tab (or `title_fire=0`) turns it off.
-
 ## The in-game settings menu
 
 Press F10, or Back+Start on the pad, while you play. The settings sit under
@@ -90,7 +87,6 @@ fsr_sharpness=80   ; 0 to 100: how much FSR 1 sharpens (filter=fsr only)
 shader=off         ; off, or a preset from the shaders folder, e.g. crt-lottes
 frame_gen=off      ; blend or motion: fills a high refresh rate display with
                    ; in-between frames (see below)
-title_fire=1       ; 0 turns off the pixel fire on the title card
 
 [input]
 rumble=1           ; 0 turns rumble off
