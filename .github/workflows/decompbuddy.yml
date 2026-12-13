@@ -1,0 +1,17 @@
+name: Tell Decomp Buddy
+
+# When a release is published, ask Decomp Buddy (decompbuddy.com) to check the
+# project now instead of at its next daily pass. It sends only the repository's
+# link, and never fails the release.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tell Decomp Buddy
+        run: curl -fsS -X POST https://tanookistudios.com/api/decomp-ping -d "repo=https://github.com/${{ github.repository }}" || true

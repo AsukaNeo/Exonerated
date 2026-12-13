@@ -15,6 +15,11 @@
 </p>
 
 <p align="center">
+  <a href="https://decompbuddy.com/games/deathrow-exonerated-xbox"><img alt="Listed on Decomp Buddy" src="https://decompbuddy.com/badge.svg"></a>
+  <a href="https://decompbuddy.com/games/deathrow-exonerated-xbox?install"><img alt="Install With Decomp Buddy" src="https://decompbuddy.com/install-button.svg"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/AsukaNeo/Exonerated/releases/latest"><b>Download</b></a>
   &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
   &nbsp;·&nbsp; <a href="#settings">Settings</a>

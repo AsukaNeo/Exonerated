@@ -1,0 +1,5 @@
+{
+  "title": "Deathrow (Exonerated)",
+  "description": "Exonerated is Deathrow for the original Xbox, recompiled to run natively on Windows: no emulator. Every match plays at the game's own speed, with Vulkan or Direct3D 11 rendering up to 8x the Xbox resolution, frame generation, SMAA and FSR 1, RetroArch shaders, widescreen, controller with rumble (Xbox, DualShock 4 and DualSense) and keyboard. Nothing from the game is included.",
+  "install_notes": "Needs your own Deathrow for the original Xbox, the North American release (version 3, default.xbe SHA-1 34ef43c83ffa6860019edc4fc183241107a11ed2), as a disc image (.iso) or its files. Unzip the release anywhere outside Program Files, start Exonerated.exe and choose your disc image or game folder when it asks. Saves and settings stay next to the exe. Needs 64-bit Windows 10 or 11 and a graphics card with Vulkan 1.3 or Direct3D 11."
+}
