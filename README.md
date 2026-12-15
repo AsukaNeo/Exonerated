@@ -270,7 +270,7 @@ needs your own copy of the game.
 | [Famous Biker 2](https://github.com/AsukaNeo/famous-biker-2) | *Dave Mirra Freestyle BMX 2* |
 | [BMX After Dark](https://github.com/AsukaNeo/bmx-after-dark) | *BMX XXX* |
 | [AgesGT Offline](https://github.com/AsukaNeo/agesgt-offline) | *Sega GT Online* |
-| [Titanium Legion](https://github.com/AsukaNeo/titanium-legion) | *Steel Battalion* (pre-alpha, not playable yet) |
+| [Titanium Legion](https://github.com/AsukaNeo/titanium-legion) | *Steel Battalion* (alpha in progress: the first mission plays) |
 
 All of them, new ones included, are listed at
 [github.com/AsukaNeo](https://github.com/AsukaNeo). In the game,
