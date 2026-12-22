@@ -20,8 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AsukaNeo/Exonerated/releases/latest"><b>Download</b></a>
-  &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
+  <a href="#getting-started">Getting started</a>
   &nbsp;·&nbsp; <a href="#controls-and-settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
