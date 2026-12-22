@@ -26,7 +26,7 @@
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/Exonerated/issues/new/choose">Report a bug</a>
-  &nbsp;·&nbsp; <a href="#more-ports">More ports</a>
+  &nbsp;·&nbsp; <a href="#more-from-me">More from me</a>
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
 
@@ -49,40 +49,29 @@ Preview - [YouTube Gameplay Video](https://www.youtube.com/watch?v=RiJnfr17ujQ)
 
 ## What you get
 
-| | Xbox | Exonerated |
-|---|---|---|
-| Resolution | 640x480 | Up to 2560x1920, changed while you play |
-| Picture | 4:3 | The game's own 16:9 mode, or 4:3 |
-| Frame rate | 30 in matches, 60 in menus | The same game speed, plus optional frame generation for high refresh rate monitors |
-| Image options | None | Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 upscaling and RetroArch shaders (CRT looks) |
-| Display | Your TV | Windowed, Borderless or Fullscreen, on any monitor |
-| Controls | Xbox pad | Xbox-style controllers, DualShock 4 and DualSense with rumble, or the keyboard |
-| Saves | The console's hard drive | A `saves` folder next to the exe, so the whole thing is portable |
+Full matches, Conquest, menus and all the movies play, with sound, rumble and
+the game speed of the Xbox.
 
-## Status
+### Enhancements
 
-Working well:
+- Up to 2560x1920 instead of 640x480, changed while you play
+- The game's own 16:9 mode, or 4:3
+- Optional frame generation for high refresh rate monitors
+- Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 and RetroArch shaders (CRT looks)
+- Windowed, borderless or fullscreen, on any monitor
+- Xbox-style controllers, DualShock 4 and DualSense with rumble, or the keyboard
+- Saves in a `saves` folder next to the exe, so the whole thing is portable
 
-- Full matches, Conquest, menus and all the movies
-- Sound, controllers with rumble, and the keyboard
-- Game speed that matches the Xbox
-- A title card, and a settings menu laid out like a PC game's own
-- The glow under the disc carrier and the lights by the goals
+### In progress and known issues
 
-### Known issues
+- A few textures glitch here and there, such as stripes on the loading screen's backdrop
+- The exe isn't code signed, so Windows may warn about it (see [If something goes wrong](#if-something-goes-wrong))
+- Linux and Steam Deck through Proton or Wine are untested
+- No online play or System Link
+- It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other graphics cards are very welcome.
 
-- A few textures glitch here and there, such as stripes on the backdrop of the
-  loading screen before a match.
-- It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other
-  graphics cards are very welcome.
-- The exe isn't code signed, so Windows may warn about it (see
-  [If something goes wrong](#if-something-goes-wrong)).
-- Linux and Steam Deck through Proton or Wine are untested.
-- Online play and System Link aren't possible.
-
-Things I'd like to get to: the last graphics glitches, testing on more graphics
-cards, button remapping, custom soundtracks and a Linux / Steam Deck build. Help
-with any of them is welcome.
+Things I'd like to get to: button remapping, custom soundtracks and a Linux /
+Steam Deck build. Help with any of them is welcome.
 
 ## Getting started
 
@@ -176,24 +165,11 @@ again. Everything it printed is in `build.log`.
 If you want to poke at the code, start with
 [docs/developers.md](docs/developers.md).
 
-## More ports
+## More from me
 
-The other Xbox games I've recompiled to run natively on Windows. Each one
-needs your own copy of the game.
-
-| Port | Plays |
-|---|---|
-| [Aggro Royale](https://github.com/AsukaNeo/aggro-royale) | *Aggressive Inline* |
-| [Famous Biker 2](https://github.com/AsukaNeo/famous-biker-2) | *Dave Mirra Freestyle BMX 2* |
-| [BMX After Dark](https://github.com/AsukaNeo/bmx-after-dark) | *BMX XXX* |
-| [AgesGT Offline](https://github.com/AsukaNeo/agesgt-offline) | *Sega GT Online* |
-| [Titanium Legion](https://github.com/AsukaNeo/titanium-legion) | *Steel Battalion* (alpha in progress: the first mission plays) |
-| [IronWing](https://github.com/AsukaNeo/ironwing) | *GunValkyrie* (beta) |
-| [Swords to a Gunfight 2](https://github.com/AsukaNeo/swordstoagunfight2) | *Unreal Championship 2* (beta) |
-
-All of them, new ones included, are listed at
-[github.com/AsukaNeo](https://github.com/AsukaNeo). In the game,
-**Settings > About** has the same links.
+All of my other ports are listed on my [GitHub page](https://github.com/AsukaNeo).
+If you'd like to support them, you can buy me a coffee on
+[Ko-fi](https://ko-fi.com/asukaneo).
 
 ## Credits
 
@@ -210,11 +186,6 @@ All of them, new ones included, are listed at
 - A professional coder's input throughout
 
 Licences and details for all of these are in [NOTICE](NOTICE).
-
-## Support
-
-If you'd like to support this and the other ports, you can buy me a coffee on
-[Ko-fi](https://ko-fi.com/asukaneo).
 
 ## AI assistance
 
