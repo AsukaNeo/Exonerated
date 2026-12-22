@@ -624,6 +624,29 @@ static void deathrow_path_hook(const char *xp)
 
 /* ── WinMain ───────────────────────────────────────────────── */
 
+/* Each start keeps the last play's xbox_kernel.log as logs\xbox_kernel.1.log,
+ * up to 20 plays back, so a log for a bug report isn't lost to the next
+ * start. Run before xbox_kernel_init, which opens the log afresh. And while
+ * the game runs, Windows mustn't blank the screen or sleep: pad-only play
+ * and long movies send no input it counts. (Both ideas from ClydeyEXE's
+ * uc2-recomp, MIT; written here.) */
+static void port_session_start(void)
+{
+    char from[64], to[64];
+    int i;
+    if (GetFileAttributesA("xbox_kernel.log") != INVALID_FILE_ATTRIBUTES) {
+        CreateDirectoryA("logs", NULL);
+        DeleteFileA("logs\\xbox_kernel.20.log");
+        for (i = 19; i >= 1; i--) {
+            snprintf(from, sizeof from, "logs\\xbox_kernel.%d.log", i);
+            snprintf(to, sizeof to, "logs\\xbox_kernel.%d.log", i + 1);
+            MoveFileA(from, to);
+        }
+        MoveFileA("xbox_kernel.log", "logs\\xbox_kernel.1.log");
+    }
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                    LPSTR lpCmdLine, int nCmdShow)
 {
@@ -793,6 +816,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Step 3: Initialize Xbox kernel */
     printf("Initializing Xbox kernel replacement...\n");
+    port_session_start();
     xbox_kernel_init();
 
     /* Step 4: Set game directory for file I/O path translation */
