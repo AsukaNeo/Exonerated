@@ -35,7 +35,7 @@
 > small graphics glitches remain. If you hit something, please
 > [open an issue](https://github.com/AsukaNeo/Exonerated/issues/new/choose).
 
-## What is this?
+## About
 
 *Deathrow* came out in 2002, only ever on the original Xbox, and the studio
 behind it is long gone. Exonerated takes the game's own code, turns it into C
@@ -59,7 +59,7 @@ Preview - [YouTube Gameplay Video](https://www.youtube.com/watch?v=RiJnfr17ujQ)
 | Controls | Xbox pad | Xbox-style controllers, DualShock 4 and DualSense with rumble, or the keyboard |
 | Saves | The console's hard drive | A `saves` folder next to the exe, so the whole thing is portable |
 
-## Where it's at
+## Status
 
 Working well:
 
@@ -321,3 +321,7 @@ every start. Please don't ask for game files or disc images, and don't share the
 
 The MIT licence ([LICENSE](LICENSE), [NOTICE](NOTICE)) covers this project's own
 code. The software comes as is, without warranty of any kind.
+
+<p align="center">
+  <img src="assets/asukaneo-mark.png" alt="AsukaNeo" width="96">
+</p>
