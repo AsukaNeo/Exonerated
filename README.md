@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://github.com/AsukaNeo/Exonerated/releases/latest"><b>Download</b></a>
   &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
-  &nbsp;·&nbsp; <a href="#settings">Settings</a>
+  &nbsp;·&nbsp; <a href="#controls-and-settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/Exonerated/issues/new/choose">Report a bug</a>
@@ -120,97 +120,14 @@ You can check your copy before downloading:
   <img src="docs/images/title-card.png" alt="The title card: Play, Settings, Exit to Windows" width="520">
 </p>
 
-To update, unzip the new version over the old one. Your game, saves and
-settings stay put.
+Everything stays in the folder you unzipped. To update, unzip the new version
+over the old one: your game, saves and settings stay put.
 
-### Where your files go
+## Controls and settings
 
-Everything stays in the folder you unzipped:
+Any Xbox-style controller works, and so do the DualShock 4 and DualSense, with rumble. The keyboard works too.
 
-```
-Exonerated.exe       the program
-exonerated.ini       your settings (written on the first start)
-game\                your copy of the game          keep
-saves\               your saves                     keep
-data\                the game's cache              safe to delete; it's rebuilt
-screenshots\         F12 screenshots
-shaders\             the RetroArch presets
-licenses\            licences for everything included
-xbox_kernel.log      the last run's log, for bug reports
-```
-
-## Controls
-
-Any Xbox-style controller works, and so do the DualShock 4 and DualSense, by
-USB or Bluetooth (the PS button opens the settings menu). The first pad plays
-as player 1. On the keyboard, Enter
-is Start, Z X C V are A B X Y, WASD moves and the arrow keys are the d-pad.
-
-| Key | What it does |
-|---|---|
-| F10, or Back+Start | Settings menu |
-| Alt+Enter or F11 | Windowed, or back to Borderless / Fullscreen |
-| F12 | Screenshot |
-
-The full key map is in [docs/settings.md](docs/settings.md#controller).
-
-## Settings
-
-Press **F10**, or **Back+Start** on the pad, at any time. The settings sit
-under four tabs (Q/E, Tab or the bumpers switch them), each with a line
-explaining what it does, and the mouse works too.
-
-<p align="center">
-  <img src="docs/images/settings-display.png" alt="The settings menu, Display tab" width="820">
-</p>
-
-### Display
-- **Display mode**: Windowed, Borderless or Fullscreen. Fullscreen switches
-  your monitor to the resolution you pick. Alt+Tab gives your desktop back,
-  and it switches again when you return.
-- **Monitor**: the monitor the game shows on, numbered as Windows numbers
-  them.
-- **Resolution** and **Refresh rate**: everything your monitor offers. After a
-  change the game asks whether to keep it, and goes back by itself after 15
-  seconds, so a resolution your monitor can't show never leaves you stuck.
-- **VSync**, **Scale** (fit, integer or stretch), **Widescreen** (the game's
-  own 16:9 mode), **Frame generation** and an **FPS counter**.
-
-### Graphics
-
-<p align="center">
-  <img src="docs/images/settings-graphics.png" alt="The settings menu, Graphics tab" width="820">
-</p>
-
-- **Renderer**: Vulkan (the default) or Direct3D 11 on the GPU, or the console's way on the CPU.
-- **Render resolution**: up to 4x the Xbox's (2560x1920), changed while you
-  play.
-- **Anisotropic filtering** up to 16x, **Sharpening** (AMD FidelityFX CAS) and
-  **anti-aliasing** (SMAA or FXAA), plus the filter used to scale the picture
-  to your window, AMD FSR 1 among them.
-- **Shader**: RetroArch presets over the finished picture, with three CRT looks
-  and AMD FSR included (through [librashader](https://github.com/SnowflakePowered/librashader)).
-
-### Controls
-- **Rumble** and an extra **stick dead zone** for worn sticks.
-- **Square stick**: stretches a modern pad's diagonals to the corners, the way
-  the original Xbox pad reached them.
-- **PlayStation pads**: Auto reads a DualShock 4 or DualSense only while no
-  Xbox pad is connected, so a pad that Steam Input or DS4Windows already shows
-  as an Xbox one doesn't count twice. On or Off for the rest.
-
-### System
-- **Master volume**, 0 to 100%.
-- **Pause in background** (off by default): the game and its sound stop while
-  the window is in the background or minimised.
-- **Skip intro movies** (off by default): straight to the title screen,
-  without the logos and the intro.
-- **Take screenshot**, **Save settings** and **Exit to Windows**.
-
-Each tab has **Restore defaults**. The display changes wait for "Apply display
-changes", as in Windows' own display settings. Settings that only take effect
-when the game starts offer a restart. Everything is saved to `exonerated.ini`;
-see [docs/settings.md](docs/settings.md).
+Press **F10** (or **Back+Start** on a pad) at any time for the settings menu. Everything is there, including the controls for your pad or keyboard, and it's saved in `exonerated.ini` next to the game. **F11** switches between windowed and fullscreen, and **F12** takes a screenshot.
 
 ## If something goes wrong
 
