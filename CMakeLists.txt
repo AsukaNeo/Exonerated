@@ -164,3 +164,10 @@ if(DR_VERSION MATCHES "([0-9]+)\\.([0-9]+)\\.([0-9]+)")
 endif()
 configure_file(src/exonerated.rc.in ${CMAKE_CURRENT_BINARY_DIR}/exonerated.rc @ONLY)
 target_sources(deathrow_recomp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/exonerated.rc)
+
+# hud_textures.txt beside the exe: the match HUD's textures, which HUD and menu
+# upscaling redraws with Super-xBR (keys only, no images; [hud1] in the
+# toolkit). The release zip takes it from assets/ too.
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/hud_textures.txt" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/hud_textures.txt")

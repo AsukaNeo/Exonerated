@@ -73,6 +73,8 @@ def allow_list(exe):
     return {
         "Exonerated.exe": exe,
         "README.txt": None,                     # generated
+        # The match HUD's textures HUD upscaling redraws: keys only, no images.
+        "hud_textures.txt": os.path.join(ROOT, "assets", "hud_textures.txt"),
         # The Vulkan pipelines play needs, built in the background from the start so
         # a first start hitches less: pipeline descriptions and our own generated
         # SPIR-V, no game data (toolkit [pl2]). From a dev build's
