@@ -75,11 +75,8 @@ def allow_list(exe):
         "README.txt": None,                     # generated
         # The match HUD's textures HUD upscaling redraws: keys only, no images.
         "hud_textures.txt": os.path.join(ROOT, "assets", "hud_textures.txt"),
-        # The Vulkan pipelines play needs, built in the background from the start so
-        # a first start hitches less: pipeline descriptions and our own generated
-        # SPIR-V, no game data (toolkit [pl2]). From a dev build's
-        # shadercache\vulkan.pipelist; copy a longer play's over it to grow it.
-        "vulkan.pipelist": os.path.join(ROOT, "assets", "vulkan.pipelist"),
+        # No vulkan.pipelist: its vertex shaders are translated from the game's own
+        # vertex programs. Each player's PC builds its own in shadercache.
         "licenses/Exonerated-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
         "licenses/Exonerated-NOTICE.txt": os.path.join(ROOT, "NOTICE"),
         "licenses/xboxrecomp-LICENSE.txt": os.path.join(TOOLKIT, "LICENSE"),
@@ -95,7 +92,7 @@ def allow_list(exe):
     }
 
 FORBIDDEN_EXT = (".xbe", ".iso", ".xiso", ".wmv", ".xmv", ".par", ".wav", ".bmp",
-                 ".png", ".log", ".c", ".h", ".pdb", ".json")
+                 ".png", ".log", ".c", ".h", ".pdb", ".json", ".pipelist")
 
 
 def run(cmd):
