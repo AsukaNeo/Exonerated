@@ -14,9 +14,8 @@ page has the zips.
 - **Fewer hitches on Vulkan.** New effects are prepared on other CPU cores,
   and the ones you've met are remembered on your PC and prepared at the next
   start.
-- **3D sound is placed correctly.** Sounds around you now use the right filter
-  for each ear and the right speakers, and the game's own low-pass and
-  equalizer settings are applied.
+- **Sound filters follow the game.** The game's own low-pass and equalizer
+  settings are applied.
 - **Fixed a possible sound freeze** when a sound stopped at just the wrong
   moment, and made 3D sound take less CPU time.
 - **Steadier long sessions.** The game's memory could run out of bookkeeping

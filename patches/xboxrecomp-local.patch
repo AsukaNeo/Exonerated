@@ -899,7 +899,7 @@ index f17f75f..2d4bdb8 100644
      int ep_frame_div;
      int sleep_acc_us;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 2f74341..af341a9 100644
+index 2f74341..dbd0c45 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
 @@ -73,6 +73,10 @@ static const struct {
@@ -929,10 +929,25 @@ index 2f74341..af341a9 100644
      set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
  }
  
-@@ -216,11 +222,17 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
+@@ -216,11 +222,33 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
   * HRIR coefficient setter
   * ============================================================ */
  
++/* RECOMP_APU_EAR=1: read the HRTF taps as sign-magnitude
++ * (upstream #481, still open) and give the right speakers the right ear. Off
++ * by default: with both on, a 3D sound's bass comes out 7 to 20 dB louder on the
++ * side it is not on (Steel Battalion mission 19: right 2.8 times left, and
++ * clipping), and nobody has compared it with a console. */
++static bool ear_fix_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("RECOMP_APU_EAR");
++        on = e && e[0] == '1';
++    }
++    return on != 0;
++}
++
 +/* A tap is a sign-magnitude byte: bit 7 the sign, bits 0-6 the magnitude in
 + * 1/128. Read as two's complement every negative tap turned into
 + * -(128 - magnitude), so the smallest ones became the largest and a title's
@@ -945,11 +960,12 @@ index 2f74341..af341a9 100644
 -    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
 +    float magnitude = (value & 0x7F) / 128.0f;
 +    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] =
++        !ear_fix_on() ? int8_to_float((int8_t)value) :
 +        (value & 0x80) ? -magnitude : magnitude;
  }
  
  /* ============================================================
-@@ -556,10 +568,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -556,10 +584,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
          if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
              assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
              slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
@@ -964,7 +980,7 @@ index 2f74341..af341a9 100644
              int coeff_idx = slot * 2;
              set_hrir_coeff_tar(d, 0, coeff_idx, left0);
              set_hrir_coeff_tar(d, 1, coeff_idx, right0);
-@@ -567,8 +579,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -567,8 +595,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
              set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
          } else if (method == NV1BA0_PIO_SET_HRIR_X) {
              assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
@@ -975,7 +991,7 @@ index 2f74341..af341a9 100644
              int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
              set_hrir_coeff_tar(d, 0, 30, left30);
              set_hrir_coeff_tar(d, 1, 30, right30);
-@@ -1275,6 +1287,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1275,6 +1303,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  d->vp.ssl[v].ssl_index = 0;
                  voice_off(d, (uint16_t)v);
              } else {
@@ -983,7 +999,7 @@ index 2f74341..af341a9 100644
                  set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE +
                                    d->vp.ssl[v].ssl_index,
                                    NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
-@@ -1338,7 +1351,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1338,7 +1367,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  uint32_t linear_addr = block_index * (uint32_t)block_size;
                  if (stream) {
                      hwaddr addr = segment_offset + linear_addr;
@@ -992,7 +1008,7 @@ index 2f74341..af341a9 100644
                             block_size);
                  } else {
                      linear_addr += ba;
-@@ -1347,7 +1360,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1347,7 +1376,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                          hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
                                                     0xFFFFFFFF, linear_addr);
                          adpcm_block[word_index] =
@@ -1001,7 +1017,7 @@ index 2f74341..af341a9 100644
                          linear_addr += 4;
                      }
                  }
-@@ -1377,19 +1390,19 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1377,19 +1406,19 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  float fval;
                  switch (sample_size) {
                  case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
@@ -1025,7 +1041,7 @@ index 2f74341..af341a9 100644
                      fval = int32_to_float(ival);
                      break;
                  default:
-@@ -1425,6 +1438,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1425,6 +1454,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                      d->vp.ssl[v].count[ssl_index] = 0;
                  d->vp.ssl[v].ssl_index = next_index;
                  d->vp.ssl[v].ssl_seg = 0;
@@ -1033,7 +1049,7 @@ index 2f74341..af341a9 100644
                  set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE + ssl_index,
                                    NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
              }
-@@ -1692,9 +1706,57 @@ static void voice_process(MCPXAPUState *d,
+@@ -1692,9 +1722,57 @@ static void voice_process(MCPXAPUState *d,
              float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
              sv_filter *filter = &d->vp.filters[v].svf[ch];
              setup_svf(filter, fc_f, q_f, F_LP);
@@ -1093,7 +1109,7 @@ index 2f74341..af341a9 100644
              }
          }
      }
-@@ -1735,9 +1797,18 @@ static void voice_process(MCPXAPUState *d,
+@@ -1735,9 +1813,19 @@ static void voice_process(MCPXAPUState *d,
          float g0 = f->gain_valid ? f->gain_prev[b] : g;
          float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
          f->gain_prev[b] = g;
@@ -1104,7 +1120,8 @@ index 2f74341..af341a9 100644
 +         * had no left and right (uc2-recomp HISTORY.md entry 22). Slots 0 and
 +         * 1 take the left output, 2 and 3 the right. */
 +        int src_ch = b % output_channels;
-+        if (v < MCPX_HW_MAX_3D_VOICES && b < 4 && output_channels == 2)
++        if (v < MCPX_HW_MAX_3D_VOICES && b < 4 && output_channels == 2 &&
++            ear_fix_on())
 +            src_ch = b >> 1;
          for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
              mixbins[bin[b]][i] +=
@@ -1113,7 +1130,7 @@ index 2f74341..af341a9 100644
          }
      }
      d->vp.filters[v].gain_valid = true;
-@@ -1797,6 +1868,126 @@ static void vp_trace_positions(MCPXAPUState *d)
+@@ -1797,6 +1885,126 @@ static void vp_trace_positions(MCPXAPUState *d)
      }
  }
  
@@ -1240,7 +1257,7 @@ index 2f74341..af341a9 100644
  void mcpx_apu_vp_frame(MCPXAPUState *d,
                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
  {
-@@ -1804,6 +1995,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1804,6 +2012,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
       * after the voice trapped last time. */
      uint16_t first_idle = 0xFFFF, next_idle = 0xFFFF;
      bool past_last = d->vp.idle_trap_last == 0xFFFF;
@@ -1248,7 +1265,7 @@ index 2f74341..af341a9 100644
  
      memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
  
-@@ -1814,6 +2006,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1814,6 +2023,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          next = voice_list_regs[list].next;
  
          d->regs[current] = d->regs[top];
@@ -1256,7 +1273,7 @@ index 2f74341..af341a9 100644
          uint16_t prev = 0xFFFF;
  
          for (int i = 0; d->regs[current] != 0xFFFF; i++) {
-@@ -1823,6 +2016,22 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1823,6 +2033,22 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              }
  
              uint16_t v = (uint16_t)d->regs[current];
@@ -1279,7 +1296,7 @@ index 2f74341..af341a9 100644
              d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
              bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-@@ -1838,13 +2047,44 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1838,13 +2064,44 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
               * reached, the idle voices behind it never reported, and the
               * title spun waiting on one of them (JSRF froze after minutes of
               * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
@@ -1328,7 +1345,7 @@ index 2f74341..af341a9 100644
                      if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                         NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
                          if (prev == 0xFFFF)
-@@ -1854,9 +2094,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1854,9 +2111,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                                             NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
                                             0xFFFF);
                          if (++healed <= 20)
@@ -1340,7 +1357,7 @@ index 2f74341..af341a9 100644
                      }
                      ReleaseSRWLockExclusive(&s_fe_lock);
                      break;
-@@ -1881,6 +2121,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1881,6 +2138,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          }
      }
  
@@ -1349,7 +1366,7 @@ index 2f74341..af341a9 100644
      /* One trap at a time: a second idle voice in the same frame would
       * overwrite FEDECPARAM before the ISR has read the first; the rest trap
       * on later frames, once the ISR has resumed the front end. Each frame
-@@ -1969,6 +2211,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+@@ -1969,6 +2228,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
      memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
      memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
      d->vp.idle_trap_last = 0xFFFF;
