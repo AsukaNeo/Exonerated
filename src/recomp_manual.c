@@ -193,6 +193,11 @@ void recomp_icall_not_code_log(uint32_t va)
 int xbox_gdlock_insn(const char *text, uint32_t va);   /* gd1 */
 void recomp_unimpl(const char *text, uint32_t va)
 {
+    extern int xbox_gdlock_insn(const char *text, uint32_t va);
+    /* cli and sti around a few memory accesses: hold off ISRs and DPCs, as on
+     * the console, instead of doing nothing (kernel_hal.c, gd1). */
+    if (xbox_gdlock_insn(text, va))
+        return;
     if (xbox_gdlock_insn(text, va)) return;   /* gd1: cli/sti */
     static int printed;
     const char *trap = getenv("RECOMP_UNIMPL_TRAP");
