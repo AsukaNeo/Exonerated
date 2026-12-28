@@ -23562,7 +23562,7 @@ index 0000000..04c129c
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..2a2ff92 100644
+index cee70c0..170e4b7 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,99 @@
@@ -23930,7 +23930,7 @@ index cee70c0..2a2ff92 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,312 +389,5023 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,312 +389,5030 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -24700,6 +24700,10 @@ index cee70c0..2a2ff92 100644
 +static char          s_about_version[32];   /* the About tab\'s Version row */
 +
 +static void ov_mouse(HWND hwnd, int x, int y, int button);
++/* Where the pointer was. Windows sends a move when a window opens under a
++ * resting pointer; that one must not pick a row. */
++static POINT s_mouse_at;
++static int   s_mouse_seen;
 +
 +/* ---- display mode, monitor and resolution ------------------------------- */
 +
@@ -25470,6 +25474,8 @@ index cee70c0..2a2ff92 100644
 +{
 +    if (s_launcher || on == (s_ov_open != 0))
 +        return;
++    if (on)
++        s_mouse_seen = GetCursorPos(&s_mouse_at) != 0;
 +    InterlockedExchange(&s_ov_open, on);
 +    s_dp.held = 0;                  /* display changes not applied are dropped */
 +    if (!on && s_keep.until)
@@ -26405,13 +26411,14 @@ index cee70c0..2a2ff92 100644
 + * still pointer, which would take the selection from the keys or pad. */
 +static void ov_mouse(HWND hwnd, int x, int y, int button)
 +{
-+    static POINT last = { -1, -1 };
 +    POINT pt, screen;
-+    int i;
++    int i, moved;
 +    GetCursorPos(&screen);          /* on screen: the window may have moved */
-+    if (!button && screen.x == last.x && screen.y == last.y)
++    moved = s_mouse_seen && (screen.x != s_mouse_at.x || screen.y != s_mouse_at.y);
++    s_mouse_at = screen;
++    s_mouse_seen = 1;
++    if (!button && !moved)
 +        return;
-+    last = screen;
 +    pt.x = x;
 +    pt.y = y;
 +    if (button)
@@ -29218,7 +29225,7 @@ index cee70c0..2a2ff92 100644
  
      memset(&bi, 0, sizeof(bi));
      bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-@@ -557,37 +5416,198 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -557,37 +5423,198 @@ static DWORD WINAPI fb_thread(LPVOID unused)
      bi.bmiHeader.biCompression = BI_RGB;
  
      s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
@@ -29432,7 +29439,7 @@ index cee70c0..2a2ff92 100644
          }
          {
              /* One dump a few seconds in, so the title has had time to render
-@@ -599,45 +5619,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +5626,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -29548,7 +29555,7 @@ index cee70c0..2a2ff92 100644
      return 0;
  }
  
-@@ -645,7 +5715,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +5722,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -29557,7 +29564,7 @@ index cee70c0..2a2ff92 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +5726,70 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +5733,70 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
