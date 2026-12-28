@@ -3,6 +3,21 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
+## Unreleased
+
+- **New title card.** The menu is a list on a slanted panel with the logo on
+  the right: Play, Update (when there is one), Settings, More Ports and Exit to
+  Windows. More Ports opens the page with every other port in your browser.
+- **Settings tabs run across the top**, so LB and RB move left and right along
+  them. The text fits itself to the window, and the settings are regrouped:
+  everything about smoothness together, and detail apart from picture.
+- Changes made in game are saved when you close the menu.
+- The About tab shows Project page and Report a bug again; the list of ports
+  had pushed them off the end.
+- Keys pressed quickly in the menus are no longer lost.
+- **The title card always shows.** An Enter or A still held from starting the
+  game no longer presses Play before you've seen it.
+
 ## 1.3.0 (2026-12-28)
 
 - **60 fps matches.** Settings > Display > 60 fps matches runs matches at a

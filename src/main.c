@@ -188,9 +188,8 @@ static void dr_default_env(void)
 }
 
 /* The launcher: a title card with Play, Settings and Exit to Windows before
- * the game starts (xboxrecomp fb_present.c). On in a release build, off in a
- * developer build so scripted runs start straight away; RECOMP_LAUNCHER=1 or
- * 0 says otherwise. The renderer picked there replaces the ini's, unless you
+ * the game starts (xboxrecomp fb_present.c). Every start opens it, in a
+ * developer build too; scripted runs set RECOMP_LAUNCHER=0 to go straight in. The renderer picked there replaces the ini's, unless you
  * set RECOMP_PB_BACKEND yourself. */
 #ifndef DR_VERSION
 #define DR_VERSION "dev"
@@ -342,11 +341,7 @@ extern int xbox_FramebufferWindowGpu(void);
 static void dr_launcher(void)
 {
     const char *v = getenv("RECOMP_LAUNCHER");
-#ifdef DR_RELEASE
     int on = !(v && !strcmp(v, "0"));
-#else
-    int on = v && strcmp(v, "0") != 0;
-#endif
     if (!on)
         return;
     xbox_LauncherRun(DR_VERSION);

@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 mkdir -p logs
 log="logs/${1:?usage: ./run.sh name [seconds]}.log"
 
-RECOMP_PAD_PRESS=0x10 RECOMP_WATCHDOG_SECS=${2:-60} \
+RECOMP_LAUNCHER=0 RECOMP_PAD_PRESS=0x10 RECOMP_WATCHDOG_SECS=${2:-60} \
     ./build/Release/deathrow_recomp.exe > "$log" 2>&1
 echo "exit=$?  ($log)"
 

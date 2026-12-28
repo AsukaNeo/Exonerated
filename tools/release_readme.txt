@@ -22,13 +22,14 @@ FIRST START
   You can also drag the .iso onto Exonerated.exe. Everything then lives in
   this one folder: Exonerated.exe, exonerated.ini (written on the first
   start), game and saves.
-  4. The title card opens: Play, Settings or Exit to Windows. Use the
-     arrow keys or d-pad and Enter or A, or the mouse.
+  4. The title card opens: choose Play. Use the arrow keys or d-pad and
+     Enter or A, or the mouse.
 
 SETTINGS
   Settings on the title card, or F10 (Back+Start on the pad) while you play.
-  Four tabs: Display, Graphics, Controls and System. Switch them with Q/E,
-  Tab or the bumpers. The line under the list explains each setting.
+  Five tabs across the top: Display, Graphics, Controls, System and About.
+  Switch them with Q/E, Tab or the bumpers. The text on the right explains
+  each setting.
   - Display mode: Windowed, Borderless or Fullscreen, on the monitor you
     choose. Fullscreen uses the resolution you pick. After switching, the
     game asks whether to keep it, and goes back by itself after 15 seconds.

@@ -103,10 +103,10 @@ You can check your copy before downloading:
 2. Run `Exonerated.exe` and point it at your disc image or `default.xbe`. It
    checks that it's the right release, then copies the game into a `game`
    folder next to the exe. That only happens the first time.
-3. You'll land on the title card: Play, Settings or Exit.
+3. You'll land on the title card: choose Play.
 
 <p align="center">
-  <img src="docs/images/title-card.png" alt="The title card: Play, Settings, Exit to Windows" width="520">
+  <img src="docs/images/title-card.png" alt="The title card: Play, Settings, More Ports, Exit to Windows" width="520">
 </p>
 
 Everything stays in the folder you unzipped. To update, unzip the new version

@@ -2,26 +2,28 @@
 
 ## The title card
 
-The downloaded game starts on a title card with Play, Settings and Exit to
-Windows. Anything you change under Settings applies right away, renderer and
-widescreen included, since the game hasn't started yet. It's saved to
+The game always starts on a title card: Play, Update (only when a newer
+version is out), Settings, More Ports (opens the AsukaNeo page in your
+browser) and Exit to Windows. Anything you change under Settings applies
+right away, renderer and widescreen included, since the game hasn't started yet. It's saved to
 `exonerated.ini` when you back out. Arrow keys or d-pad plus Enter or A work,
 and so does the mouse.
 
 ## The in-game settings menu
 
 Press F10, or Back+Start on the pad, while you play. The settings sit under
-four tabs, Display, Graphics, Controls and System; switch with Q and E, Tab,
-Page Up/Down or the pad's bumpers, or click a tab. The line under the list
+five tabs across the top, Display, Graphics, Controls, System and About;
+switch with Q and E, Tab, Page Up/Down or the pad's bumpers (LB goes left along the tabs, RB right), or
+click a tab. The text on the right
 explains the setting you're on, and the footer shows the keys or the pad's
 buttons, whichever you used last.
 
 Most things change on the spot: vsync, scaling and filtering, render
 resolution, the image options (anisotropic filtering, sharpening, FXAA, frame
 generation), the FPS counter, rumble, the stick dead zone, PlayStation pads,
-the master volume and pausing in the background. Save settings (System tab)
-writes it all to `exonerated.ini`, and Restore defaults on each tab puts that
-tab back to how the download ships.
+the master volume and pausing in the background. Closing the menu
+saves it all to `exonerated.ini`, and Restore this tab's defaults puts the tab you're
+on back to how the download ships.
 
 Display mode, Monitor and Resolution wait for "Apply display changes", which
 shows up once you've changed one; closing the menu drops them. Fullscreen

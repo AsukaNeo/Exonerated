@@ -19,8 +19,8 @@ A few switches that come up a lot:
 
 - `RECOMP_PB_BACKEND=d3d11`, `vulkan` or `cpu` picks the renderer for one run, whatever
   the ini says.
-- `RECOMP_LAUNCHER=1` shows the title card in a dev build (it normally only
-  appears in release builds, so test runs start straight away).
+- `RECOMP_LAUNCHER=0` skips the title card, for scripted runs (`run.sh` sets
+  it). Every other start opens it, in dev builds too.
 - `RECOMP_PVIDEO=0` turns off the video overlay the movies play on, and
   `DR_FMV_WINDOW=1` brings back the old separate movie window.
 
