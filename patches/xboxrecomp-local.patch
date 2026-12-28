@@ -23551,10 +23551,10 @@ index 0000000..c5973ff
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..7292cb8 100644
+index cee70c0..2c64652 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
-@@ -7,28 +7,97 @@
+@@ -7,28 +7,99 @@
   * implemented, none of it is observable. This is the other half: a window that
   * reads that memory and puts it on screen.
   *
@@ -23621,6 +23621,8 @@ index cee70c0..7292cb8 100644
 + *                                      preset), D3D11 presenter only; an
 + *                                      older ini's fxaa=1 (RECOMP_FXAA)
 + *                                      reads as fxaa
++ *   RECOMP_60FPS         fps60 in [game]  1 = matches at 60 frames a second,
++ *                        in a game that offers it (0)
 + *   RECOMP_FRAME_GEN     frame_gen     off (default), blend or motion: show
 + *                                      the GPU back end's frames at the
 + *                                      display's refresh rate, with frames
@@ -23663,7 +23665,7 @@ index cee70c0..7292cb8 100644
  /* Which keys are down, for the pad stand-in in src/input: this window
   * records them in the shared key table (src/input/keyboard.c).
   *
-@@ -38,15 +107,33 @@
+@@ -38,15 +109,33 @@
   * is the thing that receives the keys, so that is what has to remember
   * them. */
  #include "keyboard.h"   /* src/input */
@@ -23702,7 +23704,7 @@ index cee70c0..7292cb8 100644
  static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
  static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  
-@@ -65,68 +152,119 @@ static uint32_t     *s_present[2];
+@@ -65,68 +154,119 @@ static uint32_t     *s_present[2];
  static LONG          s_present_idx = -1;   /* -1 until the first flip */
  static SRWLOCK       s_present_lock = SRWLOCK_INIT;
  
@@ -23883,7 +23885,7 @@ index cee70c0..7292cb8 100644
  }
  
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
-@@ -161,6 +299,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -161,6 +301,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
  
      if (!s_fb_running || !fb_va || !pitch)
          return;
@@ -23892,7 +23894,7 @@ index cee70c0..7292cb8 100644
      if (getenv("RECOMP_FB_VA"))
          return;                       /* pinned: leave the old path alone */
      AcquireSRWLockExclusive(&s_present_lock);
-@@ -201,16 +341,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -201,16 +343,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
              memset(dst, 0, (size_t)s_fb_width * 4);
          }
      }
@@ -23917,7 +23919,7 @@ index cee70c0..7292cb8 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,68 +387,1003 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,68 +389,1005 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -24003,6 +24005,7 @@ index cee70c0..7292cb8 100644
 +    int  square;            /* [input] square_stick: full diagonals, as on the Duke */
 +    int  playstation;       /* [input] playstation: XBOX_PS_OFF, _ON or _AUTO */
 +    int  volume;            /* [audio] volume: master volume, 0 to 100 */
++    int  fps60;             /* [game] fps60: 60 frames a second, where the game offers it */
 +    int  skip_intros;       /* [game] skip_intros: the game's intro movies stay unplayed */
 +    int  focus_pause;       /* the game and its sound wait while the window is in the background */
 +    int  updates;           /* UPD_: check GitHub for a newer release on the launcher, and install it */
@@ -24316,6 +24319,7 @@ index cee70c0..7292cb8 100644
 +    c->volume = cfg_int_in("audio", "RECOMP_VOLUME", "volume", 100);
 +    if (c->volume < 0) c->volume = 0;
 +    if (c->volume > 100) c->volume = 100;
++    c->fps60 = cfg_int_in("game", "RECOMP_60FPS", "fps60", 0) != 0;
 +    c->skip_intros = cfg_int_in("game", "RECOMP_SKIP_INTROS", "skip_intros", 0) != 0;
 +    c->render_scale = cfg_int("RECOMP_RENDER_SCALE", "render_scale", 1);
 +    if (c->render_scale < 1)
@@ -24966,7 +24970,7 @@ index cee70c0..7292cb8 100644
          xbox_InputKeySet((int)w, 1);
          /* A Shift, Ctrl or Alt is also its side's key, for bindings to
           * "lshift" and the like; wParam stays the either-side one. */
-@@ -348,11 +1429,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -348,11 +1433,18 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
  
      /* Mouse buttons go in the same table, for bindings that name them.
       * Capturing the mouse while one is down delivers its release even
@@ -24986,7 +24990,7 @@ index cee70c0..7292cb8 100644
          {
              int down = 0;
              int vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
-@@ -369,126 +1457,3797 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -369,126 +1461,3812 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      case WM_KILLFOCUS:
          xbox_InputKeysClear();
          return 0;
@@ -25103,7 +25107,7 @@ index cee70c0..7292cb8 100644
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_FOCUSPAUSE, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
 +       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO,
-+       OV_PSPADS, OV_VOLUME, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
++       OV_PSPADS, OV_VOLUME, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_FPS60, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
 +#define OV_MAX_ROWS 24
 +
 +enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_ABOUT, PG_COUNT };
@@ -25387,6 +25391,13 @@ index cee70c0..7292cb8 100644
 +    }
 +}
 +
++/* [n60] A game that can run its play at 60 frames a second instead of 30
++ * says so before the launcher opens (xbox_FramebufferOffer60), which shows
++ * the switch, and asks for the setting as it runs. */
++static int s_offer60;
++void xbox_FramebufferOffer60(void) { s_offer60 = 1; }
++int  xbox_FramebufferWant60(void)  { return s_offer60 && *(volatile int *)&s_cfg.fps60; }
++
 +/* The rows under one tab, as OV_ items. A setting that waits for a restart
 + * puts "Restart now" at the foot of every tab, where it was just changed. */
 +static int ov_page_rows(int page, int *rows)
@@ -25403,6 +25414,8 @@ index cee70c0..7292cb8 100644
 +        rows[n++] = OV_VSYNC;
 +        rows[n++] = OV_SCALE;
 +        rows[n++] = OV_WIDE;
++        if (s_offer60)
++            rows[n++] = OV_FPS60;
 +        rows[n++] = OV_FRAMEGEN;
 +        rows[n++] = OV_FPS;
 +        rows[n++] = OV_DEFAULTS;
@@ -25509,7 +25522,7 @@ index cee70c0..7292cb8 100644
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Resume",
 +        "Play", "Settings", "Back", "Refresh rate", "Restore defaults", "Shader", "Square stick", "Skip intro movies",
 +        "PlayStation pads", "Master volume", "HUD and menu upscaling", "Brightness",
-+        "Update", "Updates"
++        "Update", "Updates", "60 fps matches"
 +    };
 +    if (s_gpu_pending < 0)
 +        s_gpu_pending = s_cfg.gpu;
@@ -25590,6 +25603,7 @@ index cee70c0..7292cb8 100644
 +                 : s_cfg.frame_gen == FG_BLEND ? "Blend" : "Off",
 +                 s_cfg.frame_gen && !s_cfg.gpu ? " (GPU renderer only)" : "");
 +        break;
++    case OV_FPS60:    snprintf(value, n, "%s", s_cfg.fps60 ? "On" : "Off"); break;
 +    case OV_FPS:      snprintf(value, n, "%s", s_cfg.fps_counter ? "On" : "Off"); break;
 +    case OV_FOCUSPAUSE: snprintf(value, n, "%s", s_cfg.focus_pause ? "On" : "Off"); break;
 +    case OV_UPDATES:    snprintf(value, n, "%s", s_cfg.updates == UPD_AUTO ? "Auto"
@@ -25656,7 +25670,8 @@ index cee70c0..7292cb8 100644
 +        "Redraws the game's HUD, menu art and fonts 2x or 4x larger with Super-xBR, so they stay sharp at high render resolutions.",
 +        "Brightens or darkens the picture's midtones; black and white stay as they are. 100% is the game's own.",
 +        "Downloads the new version from GitHub, checks it, installs it here and restarts. Your saves and settings stay.",
-+        "Notify checks GitHub for a new version when the game starts and offers it on the title screen. Auto also installs it. Off never checks."
++        "Notify checks GitHub for a new version when the game starts and offers it on the title screen. Auto also installs it. Off never checks.",
++        "Runs matches at 60 frames a second instead of the console's 30, at the same game speed. Takes effect at the next match."
 +    };
 +    if (i == OV_GPU && GPU_HAVE_VULKAN)
 +        return "GPU draws at higher resolutions with Direct3D 11 or Vulkan (newer, falls back to "
@@ -25713,6 +25728,8 @@ index cee70c0..7292cb8 100644
 +    ok &= WritePrivateProfileStringA("display", "pause_on_focus_loss", s_cfg.focus_pause ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "updates", s_cfg.updates == UPD_AUTO ? "2" : s_cfg.updates == UPD_NOTIFY ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("display", "frame_gen", frame_gen_name(s_cfg.frame_gen), s_ini);
++    if (s_offer60)
++        ok &= WritePrivateProfileStringA("game", "fps60", s_cfg.fps60 ? "1" : "0", s_ini);
 +    ok &= WritePrivateProfileStringA("input", "rumble", xbox_InputGetRumble() ? "1" : "0", s_ini);
 +    snprintf(v, sizeof v, "%d", xbox_InputGetDeadZone());
 +    ok &= WritePrivateProfileStringA("input", "deadzone", v, s_ini);
@@ -25867,6 +25884,7 @@ index cee70c0..7292cb8 100644
 +    case OV_FXAA:      s_cfg.aa = (s_cfg.aa + AA_COUNT + (dir < 0 ? -1 : 1)) % AA_COUNT; break;
 +    case OV_SHADER:    fb_shader_step(dir); break;
 +    case OV_FRAMEGEN:  s_cfg.frame_gen = (s_cfg.frame_gen + 3 + dir) % 3; break;
++    case OV_FPS60:     s_cfg.fps60 = !s_cfg.fps60; break;
 +    case OV_FPS:       s_cfg.fps_counter = !s_cfg.fps_counter; break;
 +    case OV_FOCUSPAUSE: s_cfg.focus_pause = !s_cfg.focus_pause; focus_pause_update(); break;
 +    case OV_UPDATES:    s_cfg.updates = (s_cfg.updates + 3 + dir) % 3;
@@ -25943,6 +25961,7 @@ index cee70c0..7292cb8 100644
 +        s_wide_pending = d.widescreen;
 +        if (s_launcher)
 +            s_cfg.widescreen = d.widescreen;
++        s_cfg.fps60 = d.fps60;
 +        s_cfg.frame_gen = d.frame_gen;
 +        s_cfg.fps_counter = d.fps_counter;
 +        break;
@@ -26531,7 +26550,7 @@ index cee70c0..7292cb8 100644
 +        return "Screen";
 +    case OV_SCALE: case OV_WIDE: 
 +        return "Picture";
-+    case OV_FRAMEGEN: case OV_FPS:
++    case OV_FPS60: case OV_FRAMEGEN: case OV_FPS:
 +        return "Frame rate";
 +    case OV_GPU: case OV_RENDER:
 +        return "Renderer";
@@ -28879,7 +28898,7 @@ index cee70c0..7292cb8 100644
  }
  
  static DWORD WINAPI fb_thread(LPVOID unused)
-@@ -496,57 +5255,56 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -496,57 +5274,56 @@ static DWORD WINAPI fb_thread(LPVOID unused)
      HWND hwnd;
      HDC hdc;
      BITMAPINFO bi;
@@ -28970,7 +28989,7 @@ index cee70c0..7292cb8 100644
  
      memset(&bi, 0, sizeof(bi));
      bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-@@ -557,37 +5315,197 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -557,37 +5334,197 @@ static DWORD WINAPI fb_thread(LPVOID unused)
      bi.bmiHeader.biCompression = BI_RGB;
  
      s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
@@ -29183,7 +29202,7 @@ index cee70c0..7292cb8 100644
          }
          {
              /* One dump a few seconds in, so the title has had time to render
-@@ -599,45 +5517,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +5536,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -29299,7 +29318,7 @@ index cee70c0..7292cb8 100644
      return 0;
  }
  
-@@ -645,7 +5613,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +5632,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -29308,7 +29327,7 @@ index cee70c0..7292cb8 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +5624,70 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +5643,70 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  

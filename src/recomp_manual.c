@@ -193,11 +193,6 @@ void recomp_icall_not_code_log(uint32_t va)
 int xbox_gdlock_insn(const char *text, uint32_t va);   /* gd1 */
 void recomp_unimpl(const char *text, uint32_t va)
 {
-    extern int xbox_gdlock_insn(const char *text, uint32_t va);
-    /* cli and sti around a few memory accesses: hold off ISRs and DPCs, as on
-     * the console, instead of doing nothing (kernel_hal.c, gd1). */
-    if (xbox_gdlock_insn(text, va))
-        return;
     if (xbox_gdlock_insn(text, va)) return;   /* gd1: cli/sti */
     static int printed;
     const char *trap = getenv("RECOMP_UNIMPL_TRAP");
@@ -474,8 +469,69 @@ static void xidp(const char *tag, uint32_t urb, uint32_t ctx)
  * (sub_00147030 quits when both become nonzero). */
 #include <time.h>
 extern void sub_001500E0_gen(void);
+
+/* [n60] "60 fps matches" ([game] fps60, off by default): matches at 60
+ * frames a second instead of 30.
+ *
+ * The game has both rates. At the start of a match (0x143CB9) it compares the
+ * TV's refresh rate at 0x260CA0 with 60: below it, on a 50 Hz set, it presents
+ * every vblank and steps at least 1/rate a frame; at 60 it presents every
+ * second one and steps at least 2/60. So the rate reads as NTSC's true 59.94,
+ * and the game takes its own full-rate path. The value has no other readers
+ * than that choice and the step's floor. Set by sub_0017E750 when the video
+ * mode is, hence looked at every frame. A match keeps the rate it began with,
+ * so the setting takes effect at the next one. */
+static void dr_native60(void)
+{
+    extern int xbox_FramebufferWant60(void);
+    static int was;
+    int on = xbox_FramebufferWant60();
+    uint32_t *rate = (uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + 0x260CA0);
+
+    if (on != was) {
+        was = on;
+        fprintf(stderr, "[N60] matches at %d frames a second from the next one\n", on ? 60 : 30);
+    }
+    if (on && *rate == 0x42700000u)            /* 60.0f */
+        *rate = 0x426FC28Fu;                   /* 59.94f */
+    else if (!on && *rate == 0x426FC28Fu)
+        *rate = 0x42700000u;
+}
+
+/* [n60] The frame timer (ms in 0x2A7A64), with two corrections while
+ * dr_native60 has set the rate: the floor is then 1/59.94 s (16.683 ms), not
+ * the game's own 1/60 (16.667, menus) or 2/60.
+ * - The step is the measured time, never below the floor, so ordinary jitter
+ *   can only lengthen it and the game ran 2-3% fast. Within a quarter of the
+ *   floor the frame was on time: the step is the floor.
+ * - Slow motion eases back by x = 0.82x + 0.18 a frame (0x1470F0, x at
+ *   0x260E00), twice as fast at twice the frames. Such a step is redone with
+ *   sqrt(0.82), which gives the same curve in seconds. */
+extern void sub_00151560_gen(void);
+void sub_00151560(void)
+{
+    static float was = 1.0f;
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    float *ms = (float *)(mem + 0x2A7A64), *slow = (float *)(mem + 0x260E00);
+    float lim = *(float *)(mem + 0x2A7A3C) * 1000.0f, d;
+
+    sub_00151560_gen();
+    if (!*(uint32_t *)(mem + 0x2A7A38) || lim < 16.675f || lim > 16.70f) {
+        was = *slow;
+        return;
+    }
+    if (*ms < lim * 1.25f)
+        *ms = lim;
+    d = *slow - (0.82f * was + 0.18f);
+    if (was >= 0.0f && was < 0.999f && d > -0.0005f && d < 0.0005f)
+        *slow = 0.905539f * was + 0.094461f;
+    was = *slow;
+}
+
 void sub_001500E0(void)
 {
+    dr_native60();
+    {
     static unsigned n, la = 0xFFFFFFFFu, le = 0xFFFFFFFFu;
     static int pr;
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
@@ -496,6 +552,7 @@ void sub_001500E0(void)
     la = a; le = e;
     if (++n % 100 == 0) {
         fprintf(stderr, "[HB] poll #%u t=%ldms tid=%lu\n", n, (long)(clock() * 1000 / CLOCKS_PER_SEC), GetCurrentThreadId());
+    }
     }
 }
 

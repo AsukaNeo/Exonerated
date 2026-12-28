@@ -3,6 +3,14 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
+## Unreleased
+
+- **60 fps matches.** Settings > Display > 60 fps matches runs matches at 60
+  frames a second instead of the console's 30, at the same game speed. Off by
+  default; takes effect at the next match.
+- **Fewer uneven frames** when sounds stop.
+- Building it yourself over an older copy: run `build.bat relift` once.
+
 ## 1.2.1 (2026-12-25)
 
 - **Update button.** The title card shows when a newer release is out and can

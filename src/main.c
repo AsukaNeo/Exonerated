@@ -783,6 +783,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         {
             /* [game] skip_intros has to be known before the first logo. */
             extern void xbox_FramebufferSettingsLoad(void);
+            extern void xbox_FramebufferOffer60(void);
+            xbox_FramebufferOffer60();      /* "60 fps matches": recomp_manual.c, n60 */
             xbox_FramebufferSettingsLoad();
         }
     }
