@@ -37,6 +37,9 @@ SETTINGS
     (1280x960), in its own 16:9 widescreen mode. Render resolution (1x-4x)
     changes at once. Renderer and Widescreen offer "Restart now to apply".
     If the picture is wrong on your graphics card, choose Renderer: Software.
+  - 60 fps matches, on the Display tab: matches at 60 frames a second instead
+    of the console's 30, at the same game speed. Off by default; takes effect
+    at the next match.
   - Shader, on the Graphics tab: RetroArch presets over the finished picture.
     crt-lottes, crt-lottes-fast and crt-hyllian give a CRT look; fsr is AMD's
     upscaler. Off by default; see shaders\README.txt.

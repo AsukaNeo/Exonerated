@@ -103,11 +103,13 @@ volume=100         ; master volume, 0 (muted) to 100
 
 [game]
 skip_intros=0      ; 1 starts at the title screen, without the intro movies
+fps60=0            ; 1 runs matches at 60 frames a second instead of 30, at the
+                   ; same game speed, from the next match on
 ```
 
 The environment variable for each one is its name in capitals with `RECOMP_`
 in front, for example `RECOMP_RENDER_SCALE=2`. A few have their own names: the
-renderer is `RECOMP_PB_BACKEND=d3d11`, `vulkan` or `cpu`, `mode` is `RECOMP_DISPLAY_MODE`,
+renderer is `RECOMP_PB_BACKEND=d3d11`, `vulkan` or `cpu`, `fps60` is `RECOMP_60FPS`, `mode` is `RECOMP_DISPLAY_MODE`,
 `pause_on_focus_loss` is `RECOMP_FOCUS_PAUSE`, `deadzone` is
 `RECOMP_PAD_DEADZONE`, `square_stick` is `RECOMP_PAD_SQUARE` and
 `playstation` is `RECOMP_PAD_PLAYSTATION`.

@@ -54,6 +54,7 @@ the game speed of the Xbox.
 ### Enhancements
 
 - Up to 2560x1920 instead of 640x480, changed while you play
+- Matches at 60 frames a second instead of 30, at the same game speed (off by default)
 - The game's own 16:9 mode, or 4:3
 - Optional frame generation for high refresh rate monitors
 - Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 and RetroArch shaders (CRT looks)
