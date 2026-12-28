@@ -23306,10 +23306,10 @@ index 3fafbe7..b30277e 100644
 +endif()
 diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..7433e98
+index 0000000..cb0382a
 --- /dev/null
 +++ b/src/video/fb_about.c
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,205 @@
 +/* fb_about.c - the settings menu's About tab (fb_present.c).
 + *
 + * The tab lists the other ports by the same author and where to report a
@@ -23351,10 +23351,11 @@ index 0000000..7433e98
 +    { "FamousBiker2",   "Famous Biker 2",  "Dave Mirra Freestyle BMX 2",       "famous-biker-2" },
 +    { "BMXAfterDark",   "BMX After Dark",  "BMX XXX",                          "bmx-after-dark" },
 +    { "AgesGTOffline",  "AgesGT Offline",  "Sega GT Online",                   "agesgt-offline" },
-+    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (pre-alpha)",      "titanium-legion" },
-+    { "IronWing",       "IronWing",        "GunValkyrie (beta)",               "ironwing" },
++    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (beta)",           "titanium-legion" },
++    { "IronWing",       "IronWing",        "GunValkyrie",                      "ironwing" },
 +    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "Unreal Championship 2 (beta)", "swordstoagunfight2" },
 +    { "GunfightChampionship", "Gunfight Championship", "Unreal Championship",         "gunfight-championship" },
++    { "Kusanagi",       "Kusanagi",        "Murakumo (beta)",                  "kusanagi" },
 +};
 +#define NPORTS ((int)(sizeof s_ports / sizeof s_ports[0]))
 +
