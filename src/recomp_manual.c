@@ -521,7 +521,8 @@ static void dr_native60(void)
  * before the caller reads the money to add the match prize. */
 #include "game_options.h"       /* the toolkit's Gameplay tab */
 
-enum { DR_OPT_PRIZES, DR_OPT_SHUTOUT, DR_OPT_PRICES, DR_OPT_OFFERS, DR_OPT_COUNT };
+enum { DR_OPT_TEAM, DR_OPT_PRIZES, DR_OPT_SHUTOUT, DR_OPT_PRICES, DR_OPT_OFFERS, DR_OPT_TACTICS,
+       DR_OPT_COUNT };
 
 static const char *const dr_prize_names[] = { "Half", "Normal", "Double", "Triple", "5x" };
 static const int dr_prize_pct[] = { 50, 100, 200, 300, 500 };
@@ -529,7 +530,17 @@ static const char *const dr_price_names[] = { "Free", "Half", "Normal", "Double"
 static const int dr_price_pct[] = { 0, 50, 100, 200 };
 static const char *const dr_offer_names[] = { "Once each", "Keep coming" };
 
+static const char *const dr_team_names[] = { "Your team", "Angels", "Slashers", "Titans", "Droids",
+                                             "First Blitzers" };
+static const char *const dr_tactic_names[] = { "Yours to set", "Automatic" };
+static const int dr_team_ids[] = { 0, 14, 15, 16, 17, 20 };
+
 static const XboxGameOption dr_options[DR_OPT_COUNT] = {
+    { "conquest_team", "Play as", "Conquest",
+      "Who takes the arena for you in Conquest: your own team, or one of the special ones. "
+      "Counts from the next match. Your team keeps its players, upgrades and place, and gets "
+      "the prizes, but its match statistics stand still.",
+      dr_team_names, 6, NULL, 0 },
     { "bonus_prizes", "Bonus prizes", "Conquest",
       "What sponsors, shutouts and challenge matches pay in Conquest. Counts for new "
       "messages, not ones you already have. The prize for the match itself stays the same.",
@@ -546,6 +557,11 @@ static const XboxGameOption dr_options[DR_OPT_COUNT] = {
       "The game offers each of its five enhancements once in a Conquest. Keep coming "
       "starts over when you've had all five.",
       dr_offer_names, 2, NULL, 0 },
+    { "team_tactics", "Team tactics", "Teammates",
+      "A computer team weighs up the score, the time and the disc every few seconds and "
+      "attacks or defends to suit. Yours keeps the tactic you last chose, in every mode. "
+      "Automatic has it do the same, so it can change what you set with the tactics button.",
+      dr_tactic_names, 2, NULL, 0 },
 };
 
 void dr_gameplay_init(void)
@@ -589,6 +605,114 @@ void sub_000EE140(void)
     sub_000EE140_gen();
 }
 
+/* Playing Conquest as another team ([cq2]).
+ *
+ * The Conquest's own team (0x563984) runs through its menus, films and saves,
+ * all made for teams 1-13, so it stays. Every way into a match copies the
+ * team's number to 0x564538 and 0x564540 and its four players from the
+ * Conquest's roster to 0x564550 (0xB8 bytes each), then opens the loading
+ * page (sub_00039680), which reads them. The other team goes in there, and
+ * sub_00034440 finds everything as it was when it books the result. */
+#define DR_TEAM_PLAYERS 0x564550u
+#define DR_PLAYER_SIZE  0xB8u
+static int dr_team_on;                      /* the team standing in, or 0 */
+static uint32_t dr_reviews[2];              /* the sides [cq3] below switched, by number */
+static uint32_t dr_team_kept[3];            /* 0x564538, 0x564540, the bench's count */
+static uint8_t dr_players_kept[4 * DR_PLAYER_SIZE];
+
+/* Record n (from 1) of a table of pointers, each 4 past its record. */
+static uint32_t dr_record(uint8_t *mem, uint32_t table, uint32_t count, uint32_t n)
+{
+    uint32_t p;
+    if (!n || n > *(uint32_t *)(mem + count))
+        return 0;
+    p = *(uint32_t *)(mem + *(uint32_t *)(mem + table) + 4 * (n - 1));
+    return p ? p - 4 : 0;
+}
+
+extern void sub_000B6490(void);             /* copy a player: ebx to, one argument from */
+extern void sub_00039680_gen(void);
+void sub_00039680(void)
+{
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t team = (uint32_t)dr_team_ids[xbox_FramebufferGameOption(DR_OPT_TEAM)];
+    uint32_t own = *(uint8_t *)(mem + 0x563984), rec, from[4];
+    int i;
+
+    dr_reviews[0] = dr_reviews[1] = 0;
+    /* the same match loading again keeps its team; any other start is new */
+    if (dr_team_on && *(uint32_t *)(mem + 0x564538) != (uint32_t)dr_team_on)
+        dr_team_on = 0;
+    if (team && !dr_team_on && *(uint32_t *)(mem + 0x5654FC) == 1 &&
+        *(uint32_t *)(mem + 0x564538) == own && *(uint32_t *)(mem + 0x56453C) != team &&
+        (rec = dr_record(mem, 0x5630BC, 0x5630C0, team)) != 0) {
+        for (i = 0; i < 4; i++)
+            if (!(from[i] = dr_record(mem, 0x5630A0, 0x5630A4, *(uint32_t *)(mem + rec + 0x44 + 4 * i))))
+                break;
+        if (i == 4) {
+            uint32_t eax = g_eax, ebx = g_ebx, ecx = g_ecx, edx = g_edx;
+
+            dr_team_kept[0] = *(uint32_t *)(mem + 0x564538);
+            dr_team_kept[1] = *(uint32_t *)(mem + 0x564540);
+            dr_team_kept[2] = *(uint32_t *)(mem + 0x5653B0);
+            memcpy(dr_players_kept, mem + DR_TEAM_PLAYERS, sizeof dr_players_kept);
+            for (i = 0; i < 4; i++) {
+                g_ebx = DR_TEAM_PLAYERS + (uint32_t)i * DR_PLAYER_SIZE;
+                g_esp -= 4; *(uint32_t *)(mem + g_esp) = from[i];
+                g_esp -= 4; *(uint32_t *)(mem + g_esp) = 0;   /* return address */
+                sub_000B6490();
+            }
+            *(uint32_t *)(mem + 0x564538) = *(uint32_t *)(mem + 0x564540) = team;
+            *(uint32_t *)(mem + 0x5653B0) = 0;                 /* no bench of other teams */
+            g_eax = eax; g_ebx = ebx; g_ecx = ecx; g_edx = edx;
+            dr_team_on = (int)team;
+            fprintf(stderr, "[CQ2] team %u plays for team %u\n", team, own);
+        }
+    }
+    sub_00039680_gen();
+}
+
+/* Our own team again, for booking the result. */
+static void dr_team_back(uint8_t *mem)
+{
+    if (dr_team_on && *(uint32_t *)(mem + 0x564538) == (uint32_t)dr_team_on) {
+        *(uint32_t *)(mem + 0x564538) = dr_team_kept[0];
+        *(uint32_t *)(mem + 0x564540) = dr_team_kept[1];
+        *(uint32_t *)(mem + 0x5653B0) = dr_team_kept[2];
+        memcpy(mem + DR_TEAM_PLAYERS, dr_players_kept, sizeof dr_players_kept);
+        fprintf(stderr, "[CQ2] team %u back for the result\n", dr_team_kept[0]);
+    }
+    dr_team_on = 0;
+}
+
+/* Each side's AI ([cq3]): its tactic at +0x90 (0 all-out defence to 4 all-out
+ * attack), and at +0x8C whether it reviews that every 4 s, which the game
+ * sets only for a side without a player. The review looks at both sides
+ * alike. This is the side's update, ecx the side (0x257F38 its vtable). */
+extern void sub_0009A6A0_gen(void);
+void sub_0009A6A0(void)
+{
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t n = *(uint32_t *)(mem + g_ecx + 0x84);
+
+    if (*(uint32_t *)(mem + g_ecx) == 0x257F38u && n < 2) {
+        uint32_t *review = (uint32_t *)(mem + g_ecx + 0x8C);
+
+        if (xbox_FramebufferGameOption(DR_OPT_TACTICS)) {
+            if (!*review) {
+                *review = 1;
+                dr_reviews[n] = g_ecx;
+                fprintf(stderr, "[CQ3] side %u reviews its tactic\n", n);
+            }
+        } else if (dr_reviews[n]) {
+            if (dr_reviews[n] == g_ecx)
+                *review = 0;
+            dr_reviews[n] = 0;
+        }
+    }
+    sub_0009A6A0_gen();
+}
+
 /* After a match: 0x563B34 has a bit for each enhancement offered so far, and
  * with all five set no more come. */
 extern void sub_00034440_gen(void);
@@ -596,6 +720,7 @@ void sub_00034440(void)
 {
     uint32_t *had = (uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + 0x563B34);
 
+    dr_team_back((uint8_t *)xbox_GetMemoryOffset());
     if ((*had & 0x1F) == 0x1F && xbox_FramebufferGameOption(DR_OPT_OFFERS)) {
         *had &= ~0x1Fu;
         fprintf(stderr, "[CQ1] all five enhancements offered: starting over\n");

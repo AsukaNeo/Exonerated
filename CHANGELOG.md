@@ -11,7 +11,11 @@ page has the zips.
 - **Settings tabs run across the top**, so LB and RB move left and right along
   them. The text fits itself to the window, and the settings are regrouped:
   everything about smoothness together, and detail apart from picture.
-- **Conquest options**, on a new Gameplay tab: bigger or smaller bonus prizes,
+- **Play Conquest as the Angels, Slashers, Titans, Droids or First Blitzers**
+  (Settings > Gameplay > Play as). Your own team keeps its players and place.
+- **Teammates can change tactics by themselves**, as computer teams do, with Team
+  tactics on Automatic.
+- **Conquest options**, on the same new Gameplay tab: bigger or smaller bonus prizes,
   cheaper or free performance enhancements, enhancement offers that keep
   coming, and shutout bonuses that are really paid (the game announces them but
   never adds the money). All of them start on the game's own values.
