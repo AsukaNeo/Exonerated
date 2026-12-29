@@ -53,6 +53,9 @@ static void default_env(void)
         { "RECOMP_KEYBOARD", "1" },     { "RECOMP_PB_EXEC", "1" },
         { "RECOMP_FB_WINDOW", "1" },    { "RECOMP_PRESENT_ON_CLEAR", "1" },
         { "RECOMP_PB_BACKEND", "vulkan" },
+        /* Holds the whole 4 GB guest window; without it another mapping
+         * can take the contiguous window and the start fails. */
+        { "RECOMP_EXT_VMA", "1" },
     };
     size_t i;
     for (i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
