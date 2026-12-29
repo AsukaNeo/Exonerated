@@ -107,6 +107,14 @@ volume=100         ; master volume, 0 (muted) to 100
 skip_intros=0      ; 1 starts at the title screen, without the intro movies
 fps60=0            ; 1 runs matches at 60 frames a second instead of 30, at the
                    ; same game speed, from the next match on
+
+[gameplay]
+bonus_prizes=1     ; what Conquest's sponsors, shutouts and challenge matches
+                   ; pay: 0 half, 1 normal, 2 double, 3 triple, 4 five times
+shutout_pay=0      ; 1 pays the shutout bonus, which the game announces but
+                   ; never adds to your money
+enhancement_prices=2   ; 0 free, 1 half, 2 normal, 3 double
+enhancement_offers=0   ; 1: enhancement offers start over once you've had all five
 ```
 
 The environment variable for each one is its name in capitals with `RECOMP_`

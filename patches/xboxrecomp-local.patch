@@ -3329,7 +3329,7 @@ index 1259d2e..d835623 100644
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..23645dd 100644
+index 2c61727..a42a599 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -94,8 +94,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
@@ -4430,7 +4430,7 @@ index 2c61727..23645dd 100644
 +    if (!vblank_enabled())
 +        return;
 +    if (!vblank_tick_due())
-         return;
++        return;
 +    InterlockedIncrement(&g_vblank_total);
 +    {
 +        void (*notify)(void) = xbox_vblank_notify;
@@ -4440,14 +4440,14 @@ index 2c61727..23645dd 100644
 +    InterlockedIncrement(&ke3_vbn);                          /* [ke3] */
 +    if (g_nv2a_gpu_event)
 +        SetEvent(g_nv2a_gpu_event);
++
++    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR)) {
++        InterlockedIncrement(&ke3_vb[2]);
+         return;
++    }
  
 -    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
 -    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
-+    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR)) {
-+        InterlockedIncrement(&ke3_vb[2]);
-+        return;
-+    }
-+
 +    if (s_irq_w1c) {
 +        s_pcrtc_pending |= NV2A_PCRTC_INTR_VBLANK;
 +        nv2a_intr_publish();
@@ -4463,7 +4463,7 @@ index 2c61727..23645dd 100644
          if (n++ < 3)
              fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
                      claimed < 0 ? "not callable" :
-@@ -3385,53 +4214,438 @@ static void kernel_vblank_tick(void)
+@@ -3385,53 +4214,461 @@ static void kernel_vblank_tick(void)
      }
  }
  
@@ -4826,24 +4826,47 @@ index 2c61727..23645dd 100644
 +    SetEvent(g_swm_done);
 +}
 +
++/* [sl1] A method the timer thread is slow to take is left posted and runs
++ * late: the title may be waiting for what its callback signals, and D3D's
++ * swap callback is one of those. It used to be dropped, and swap interrupts
++ * turned off for good, after one 2 s stall of the timer thread (a busy
++ * host, a display going away); Deathrow then waited for ever on the event at
++ * its device +0x2564. The wait still ends after 2 s in case the routine the
++ * timer thread is in waits for the executor, and swap interrupts still go off
++ * when it has taken nothing for 20 s. */
 +int xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t method, uint32_t data)
 +{
++    static int late;                      /* 2 s waits in a row; one caller */
++
 +    if (g_swm_off || !g_irq_armed || !xbox_GetConnectedInterrupt(NV2A_VECTOR))
 +        return 0;
++    while (g_swm_state != 0) {            /* the last one is still to run */
++        if (WaitForSingleObject(g_swm_done, 2000) == WAIT_OBJECT_0)
++            continue;
++        if (++late >= 10 && InterlockedCompareExchange(&g_swm_state, 0, 1) == 1) {
++            /* The timer thread never took it: it is stuck in a routine. */
++            InterlockedExchange(&g_swm_off, 1);
++            fprintf(stderr, "  [NV2A] software method not taken in %d s;"
++                            " swap interrupts off\n", late * 2);
++            return 0;
++        }
++    }
++    ResetEvent(g_swm_done);               /* set by one that ran late */
 +    g_swm_addr = ((subch & 7u) << 13) | (method & 0x1FFCu);
 +    g_swm_data = data;
 +    InterlockedExchange(&g_swm_state, 1);
 +    SetEvent(g_timer_wake);
 +    if (WaitForSingleObject(g_swm_done, 2000) != WAIT_OBJECT_0) {
-+        if (InterlockedCompareExchange(&g_swm_state, 0, 1) == 1) {
-+            /* The timer thread never took it: it is stuck in a routine. */
-+            InterlockedExchange(&g_swm_off, 1);
-+            fprintf(stderr, "  [NV2A] software method not taken in 2 s;"
-+                            " swap interrupts off\n");
-+            return 0;
++        static int said;
++        late++;
++        if (said++ < 5) {
++            fprintf(stderr, "  [NV2A] software method %08X late: the timer thread"
++                            " has not run it in 2 s\n", g_swm_addr);
++            fflush(stderr);
 +        }
-+        WaitForSingleObject(g_swm_done, INFINITE);
++        return 1;
 +    }
++    late = 0;
 +    return g_swm_claimed;
 +}
 +
@@ -4942,7 +4965,7 @@ index 2c61727..23645dd 100644
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
  int xbox_DpcDrainTimer(int *ran)
-@@ -3460,9 +4674,122 @@ int xbox_DpcDrainHere(void)
+@@ -3460,9 +4697,122 @@ int xbox_DpcDrainHere(void)
   * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
   *                       PVOID DeferredContext)
   *
@@ -5067,7 +5090,7 @@ index 2c61727..23645dd 100644
  static void bridge_KeInitializeDpc(void)
  {
      uint32_t dpc_va = STACK_ARG(0);
-@@ -3473,18 +4800,19 @@ static void bridge_KeInitializeDpc(void)
+@@ -3473,18 +4823,19 @@ static void bridge_KeInitializeDpc(void)
       * makes this memset write through NULL inside the bridge. The export
       * returns void, so refusing is doing nothing -- which is what the real
       * kernel does with an object it cannot write. */
@@ -5090,7 +5113,7 @@ index 2c61727..23645dd 100644
      g_eax = 0;
  }
  
-@@ -3848,6 +5176,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3848,6 +5199,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          }
          g_fs_base = tib;
      }
@@ -5098,7 +5121,7 @@ index 2c61727..23645dd 100644
  
      if (!kernel_timer_paced()) {
          /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-@@ -3857,10 +5186,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3857,10 +5209,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
              long long timer_due;
              int ran;
  
@@ -5115,7 +5138,7 @@ index 2c61727..23645dd 100644
              kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
          }
      }
-@@ -3892,6 +5224,22 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
+@@ -3892,6 +5247,22 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
      int i, free_slot = -1;
      uint32_t was_set = 0;
  
@@ -5138,7 +5161,7 @@ index 2c61727..23645dd 100644
      if (!g_timer_started) {
          InitializeCriticalSection(&g_timer_lock);
          g_timer_started = 1;
-@@ -4183,6 +5531,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -4183,6 +5554,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
      return (HANDLE)(uintptr_t)token;
  }
  
@@ -5148,7 +5171,7 @@ index 2c61727..23645dd 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -4665,6 +6016,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
+@@ -4665,6 +6039,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
   * lives in guest stack memory that a title can corrupt: records must climb
   * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
   * chain that breaks any of those is truncated instead of followed.
@@ -5159,7 +5182,7 @@ index 2c61727..23645dd 100644
   */
  #define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
  #define XBOX_EXCEPTION_UNWINDING  0x02u
-@@ -4678,6 +6033,7 @@ static void bridge_RtlUnwind(void)
+@@ -4678,6 +6056,7 @@ static void bridge_RtlUnwind(void)
      uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
      uint32_t prev_reg     = 0;
      uint32_t scratch      = 0;
@@ -5167,7 +5190,7 @@ index 2c61727..23645dd 100644
      int      guard;
  
      /* An unwind with no record of its own still has to tell the handlers it
-@@ -4697,7 +6053,7 @@ static void bridge_RtlUnwind(void)
+@@ -4697,7 +6076,7 @@ static void bridge_RtlUnwind(void)
  
          if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
              break;
@@ -5176,7 +5199,7 @@ index 2c61727..23645dd 100644
              break;                       /* not a stack frame: chain is broken */
          if (prev_reg && reg <= prev_reg)
              break;                       /* not climbing: cycle or corruption */
-@@ -4874,6 +6230,16 @@ static void bridge_NtReadFile(void)
+@@ -4874,6 +6253,16 @@ static void bridge_NtReadFile(void)
                      got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
          fflush(stderr);
      }
@@ -5193,7 +5216,7 @@ index 2c61727..23645dd 100644
      bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
      bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                              iostatus);
-@@ -5110,25 +6476,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -5110,25 +6499,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -5282,7 +5305,7 @@ index 2c61727..23645dd 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -6328,23 +7753,20 @@ static void bridge_IoSetIoCompletion(void)
+@@ -6328,23 +7776,20 @@ static void bridge_IoSetIoCompletion(void)
  
  static void bridge_IoStartNextPacket(void)
  {
@@ -5309,7 +5332,7 @@ index 2c61727..23645dd 100644
      g_eax = 0;
  }
  
-@@ -6504,6 +7926,41 @@ static void bridge_RtlRip(void)
+@@ -6504,6 +7949,41 @@ static void bridge_RtlRip(void)
      g_eax = 0;
  }
  
@@ -5351,7 +5374,7 @@ index 2c61727..23645dd 100644
  /* ── RtlAnsiStringToUnicodeString (ordinal 260, 3 args) ──────────────────
   *
   * NOT a call into xbox_RtlAnsiStringToUnicodeString. That one HeapAllocs on
-@@ -6522,9 +7979,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6522,9 +8002,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5362,7 +5385,7 @@ index 2c61727..23645dd 100644
  
      if (!dst_va || !src_va) {
          g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
-@@ -6532,13 +7988,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6532,13 +8011,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      }
      s_len   = BRIDGE_MEM16(src_va + 0);
      s_buf_va = BRIDGE_MEM32(src_va + 4);
@@ -5377,7 +5400,7 @@ index 2c61727..23645dd 100644
      if (do_alloc) {
          d_buf_va = xbox_HeapAlloc(unicode_bytes, 16);
          if (!d_buf_va) {
-@@ -6548,8 +8003,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6548,8 +8026,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          BRIDGE_MEM16(dst_va + 2) = (uint16_t)unicode_bytes;
          BRIDGE_MEM32(dst_va + 4) = d_buf_va;
      } else {
@@ -5388,7 +5411,7 @@ index 2c61727..23645dd 100644
              return;
          }
          d_buf_va = BRIDGE_MEM32(dst_va + 4);
-@@ -6559,16 +8014,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6559,16 +8037,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          }
      }
  
@@ -5409,7 +5432,7 @@ index 2c61727..23645dd 100644
  }
  
  /* ── RtlUnicodeStringToAnsiString (ordinal 308, 3 args)
-@@ -6578,54 +8027,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
+@@ -6578,54 +8050,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5483,7 +5506,7 @@ index 2c61727..23645dd 100644
  }
  
  /* ── NtDuplicateObject (ordinal 197, 3 args)
-@@ -6740,6 +8184,7 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6740,6 +8207,7 @@ static void bridge_RtlAppendStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5491,7 +5514,7 @@ index 2c61727..23645dd 100644
      if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
-@@ -6747,6 +8192,16 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6747,6 +8215,16 @@ static void bridge_RtlAppendStringToString(void)
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
@@ -5508,7 +5531,7 @@ index 2c61727..23645dd 100644
  /* 262: NTSTATUS RtlAppendUnicodeStringToString(PXBOX_UNICODE_STRING, PXBOX_UNICODE_STRING) */
  static void bridge_RtlAppendUnicodeStringToString(void)
  {
-@@ -6761,10 +8216,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
+@@ -6761,10 +8239,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5521,7 +5544,7 @@ index 2c61727..23645dd 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -6785,12 +8242,15 @@ static void bridge_RtlAppendUnicodeToString(void)
+@@ -6785,12 +8265,15 @@ static void bridge_RtlAppendUnicodeToString(void)
      if ((uint32_t)d_len + add_bytes > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(src_va), add_bytes);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + add_bytes);
@@ -5538,7 +5561,7 @@ index 2c61727..23645dd 100644
  
  /* 270: LONG RtlCompareString(PXBOX_ANSI_STRING, PXBOX_ANSI_STRING, BOOLEAN) */
  static void bridge_RtlCompareString(void)
-@@ -6807,13 +8267,14 @@ static void bridge_RtlCompareString(void)
+@@ -6807,13 +8290,14 @@ static void bridge_RtlCompareString(void)
      l2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5555,7 +5578,7 @@ index 2c61727..23645dd 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6836,13 +8297,14 @@ static void bridge_RtlCompareUnicodeString(void)
+@@ -6836,13 +8320,14 @@ static void bridge_RtlCompareUnicodeString(void)
      b2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5572,7 +5595,7 @@ index 2c61727..23645dd 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6917,6 +8379,7 @@ static void bridge_RtlCopyUnicodeString(void)
+@@ -6917,6 +8402,7 @@ static void bridge_RtlCopyUnicodeString(void)
      if (copy && d_buf && s_buf)
          memcpy(XBOX_TO_NATIVE(d_buf), XBOX_TO_NATIVE(s_buf), copy);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)copy;
@@ -5580,7 +5603,7 @@ index 2c61727..23645dd 100644
      g_eax = 0;
  }
  
-@@ -7045,7 +8508,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7045,7 +8531,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5589,7 +5612,7 @@ index 2c61727..23645dd 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7053,7 +8516,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7053,7 +8539,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towlower((wint_t)sp[i]);
@@ -5599,7 +5622,7 @@ index 2c61727..23645dd 100644
      BRIDGE_MEM16(dst_va + 0) = s_len;
      g_eax = 0;   /* STATUS_SUCCESS */
  }
-@@ -7082,7 +8546,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7082,7 +8569,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5608,7 +5631,7 @@ index 2c61727..23645dd 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7090,105 +8554,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7090,105 +8577,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towupper((wint_t)sp[i]);
@@ -5762,7 +5785,7 @@ index 2c61727..23645dd 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -7230,28 +8664,21 @@ static void bridge_RtlZeroMemory(void)
+@@ -7230,28 +8687,21 @@ static void bridge_RtlZeroMemory(void)
  }
  
  /* ── Rtl MultiByte <-> Unicode (ordinals 299, 300, 310, 311, 315) ──
@@ -5800,7 +5823,7 @@ index 2c61727..23645dd 100644
  }
  
  /* 300: NTSTATUS RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString,
-@@ -7259,97 +8686,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
+@@ -7259,97 +8709,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
  static void bridge_RtlMultiByteToUnicodeSize(void)
  {
      uint32_t bytes_va = STACK_ARG(0);
@@ -5914,7 +5937,7 @@ index 2c61727..23645dd 100644
  static void bridge_RtlCharToInteger(void)
  {
      uint32_t str_va = STACK_ARG(0);
-@@ -7373,9 +8747,11 @@ static void bridge_RtlCharToInteger(void)
+@@ -7373,9 +8770,11 @@ static void bridge_RtlCharToInteger(void)
      else if (*p == '+') p++;
  
      if (base_ == 0) {
@@ -5929,7 +5952,7 @@ index 2c61727..23645dd 100644
      }
  
      for (; *p; p++) {
-@@ -7429,15 +8805,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
+@@ -7429,15 +8828,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
      else if (i < nch && wp[i] == (uint16_t)'+') i++;
  
      if (base_ == 0) {
@@ -5948,7 +5971,7 @@ index 2c61727..23645dd 100644
      }
  
      for (; i < nch; i++) {
-@@ -8539,6 +9910,8 @@ static void bridge_KePulseEvent(void)
+@@ -8539,6 +9933,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5957,7 +5980,7 @@ index 2c61727..23645dd 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8607,6 +9980,14 @@ static void bridge_KeResetEvent(void)
+@@ -8607,6 +10003,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5972,7 +5995,7 @@ index 2c61727..23645dd 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8839,6 +10220,16 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8839,6 +10243,16 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -5989,7 +6012,7 @@ index 2c61727..23645dd 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -9334,6 +10725,7 @@ static void bridge_PsCreateSystemThread(void)
+@@ -9334,6 +10748,7 @@ static void bridge_PsCreateSystemThread(void)
      /* Fake handle until the worker path can write a real one. */
      if (xbox_handle_ptr)
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
@@ -5997,7 +6020,7 @@ index 2c61727..23645dd 100644
  
      if (start_routine) {
          recomp_func_t fn = recomp_lookup(start_routine);
-@@ -9543,8 +10935,8 @@ static void bridge_RtlRaiseStatus(void)
+@@ -9543,8 +10958,8 @@ static void bridge_RtlRaiseStatus(void)
   * read the wrong fixed arguments for the two non-counted variants: RtlSprintf's
   * "count" was the format pointer, and the vararg list started one slot early.
   * This walks the format itself and formats each conversion with the host CRT,
@@ -6008,7 +6031,7 @@ index 2c61727..23645dd 100644
   */
  
  /* Guest cursor over the variadic argument slots. */
-@@ -9557,23 +10949,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
+@@ -9557,23 +10972,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
  
  static uint64_t bridge_va_next64(uint32_t *pos)
  {
@@ -6039,7 +6062,7 @@ index 2c61727..23645dd 100644
  
      while (fmt[i] && used + 1 < cap) {
          if (fmt[i] != '%') {
-@@ -9590,14 +10979,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9590,14 +11002,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
          {
              char flags[8];
              int  nflags = 0;
@@ -6055,7 +6078,7 @@ index 2c61727..23645dd 100644
  
              while (fmt[i] && strchr("-+ 0#", fmt[i]) && nflags < 7)
                  flags[nflags++] = fmt[i++];
-@@ -9665,11 +11052,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9665,11 +11075,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      long long v = (long long)bridge_va_next64(&pos);
                      *cp++ = 'd'; *cp = 0;
@@ -6069,7 +6092,7 @@ index 2c61727..23645dd 100644
                  }
                  break;
              }
-@@ -9677,11 +11064,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9677,11 +11087,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = 'u'; *cp = 0;
@@ -6083,7 +6106,7 @@ index 2c61727..23645dd 100644
                  }
                  break;
              }
-@@ -9689,18 +11076,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9689,18 +11099,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = spec; *cp = 0;
@@ -6105,7 +6128,7 @@ index 2c61727..23645dd 100644
                  break;
              }
              case 's': {
-@@ -9708,107 +11095,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9708,107 +11118,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  const char *gs = sva ? (const char *)XBOX_TO_NATIVE(sva)
                                       : "(null)";
                  *cp++ = 's'; *cp = 0;
@@ -6265,7 +6288,7 @@ index 2c61727..23645dd 100644
  }
  
  /* ═══════════════════════════════════════════════════════════════════════════
-@@ -9905,9 +11283,9 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
+@@ -9905,9 +11306,9 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
      case  73: return 12;  /* IoInitializeIrp (3) */
      case  74: return  8;  /* IoInvalidDeviceRequest (2) */
      case  79: return 20;  /* IoSetIoCompletion (5) */
@@ -6278,7 +6301,7 @@ index 2c61727..23645dd 100644
      case  84: return 32;  /* IoSynchronousDeviceIoControlRequest (8) */
      case  85: return 20;  /* IoSynchronousFsdRequest (5) */
      case  86: return  0;  /* IofCallDriver (fastcall: args in ecx/edx) */
-@@ -11175,6 +12553,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11175,6 +12576,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -6430,7 +6453,7 @@ index 2c61727..23645dd 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11188,6 +12711,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11188,6 +12734,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -6439,7 +6462,7 @@ index 2c61727..23645dd 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11321,3 +12846,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11321,3 +12869,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -23808,7 +23831,7 @@ index 0000000..04c129c
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..170e4b7 100644
+index cee70c0..0f557fe 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,99 @@
@@ -23922,7 +23945,7 @@ index cee70c0..170e4b7 100644
  /* Which keys are down, for the pad stand-in in src/input: this window
   * records them in the shared key table (src/input/keyboard.c).
   *
-@@ -38,15 +109,33 @@
+@@ -38,15 +109,34 @@
   * is the thing that receives the keys, so that is what has to remember
   * them. */
  #include "keyboard.h"   /* src/input */
@@ -23937,6 +23960,7 @@ index cee70c0..170e4b7 100644
 +#include "update_check.h"
 +#include "fb_ui.h"
 +#include "recomp_exit_hook.h"
++#include "game_options.h"
 +
 +/* The largest render scale: an NV2A surface is at most 2048 pixels on a side
 + * and a D3D11 texture at most 16384 (D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION),
@@ -23961,7 +23985,7 @@ index cee70c0..170e4b7 100644
  static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
  static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  
-@@ -65,68 +154,119 @@ static uint32_t     *s_present[2];
+@@ -65,68 +155,119 @@ static uint32_t     *s_present[2];
  static LONG          s_present_idx = -1;   /* -1 until the first flip */
  static SRWLOCK       s_present_lock = SRWLOCK_INIT;
  
@@ -24142,7 +24166,7 @@ index cee70c0..170e4b7 100644
  }
  
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
-@@ -161,6 +301,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -161,6 +302,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
  
      if (!s_fb_running || !fb_va || !pitch)
          return;
@@ -24151,7 +24175,7 @@ index cee70c0..170e4b7 100644
      if (getenv("RECOMP_FB_VA"))
          return;                       /* pinned: leave the old path alone */
      AcquireSRWLockExclusive(&s_present_lock);
-@@ -201,16 +343,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -201,16 +344,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
              memset(dst, 0, (size_t)s_fb_width * 4);
          }
      }
@@ -24176,7 +24200,7 @@ index cee70c0..170e4b7 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,312 +389,5030 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,312 +390,5150 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -24447,6 +24471,7 @@ index cee70c0..170e4b7 100644
 -        } else {
 -            memset(dst, 0, (size_t)s_fb_width * 4);
 -        }
+-    }
 +/* Whether to tell the title the TV is widescreen (RECOMP_WIDESCREEN or
 + * [display] widescreen). Asked by the kernel when the title reads its video
 + * settings, which can be before the window thread has read the ini. */
@@ -24456,35 +24481,6 @@ index cee70c0..170e4b7 100644
 +        return 0;
 +    cfg_load_once();
 +    return s_cfg.widescreen;
-+}
-+
-+/* The GPU back end's render scale (RECOMP_RENDER_SCALE or [display]
-+ * render_scale, 1-8). Fixed for the run: the back end sizes its targets on
-+ * first use. 1 without a window, since only the window can show the larger
-+ * image. */
-+int xbox_FramebufferWindowRenderScale(void)
-+{
-+    if (!getenv("RECOMP_FB_WINDOW"))
-+        return 1;
-+    cfg_load_once();
-+    return s_cfg.render_scale;
-+}
-+
-+/* The GPU back end's anisotropic filtering override (RECOMP_ANISOTROPY or
-+ * [display] anisotropy): 0 to leave the title's own, else 2, 4, 8 or 16.
-+ * Asked for every new texture sampler, so the overlay's changes apply while
-+ * playing. */
-+int xbox_FramebufferWindowAnisotropy(void)
-+{
-+    static int window = -1;
-+    if (s_cfg_state != 2) {
-+        if (window < 0)
-+            window = getenv("RECOMP_FB_WINDOW") != NULL;
-+        if (!window)
-+            return 0;
-+        cfg_load_once();
-     }
-+    return *(volatile int *)&s_cfg.anisotropy;
  }
  
 -/* Write what the window is currently showing to a 24-bit BMP.
@@ -24493,26 +24489,20 @@ index cee70c0..170e4b7 100644
 - * that the title really did render black. Dumping the same converted pixels
 - * the window draws settles which, and does it without a screenshot. */
 -int xbox_FramebufferDumpBmp(const char *path)
-+/* The GPU back end's 2D art upscaling (RECOMP_UI_SCALE or [display]
-+ * ui_scale): 0 off, 2 or 4. The textures the title draws its HUD, menus
-+ * and fonts with are scaled that much with Super-xBR when first used.
-+ * Asked as textures are bound, so the overlay's changes apply while
-+ * playing. */
-+int xbox_FramebufferWindowUiScale(void)
++/* The GPU back end's render scale (RECOMP_RENDER_SCALE or [display]
++ * render_scale, 1-8). Fixed for the run: the back end sizes its targets on
++ * first use. 1 without a window, since only the window can show the larger
++ * image. */
++int xbox_FramebufferWindowRenderScale(void)
  {
 -    FILE *f;
 -    uint32_t row = ((s_fb_width * 3u) + 3u) & ~3u;
 -    uint32_t img = row * s_fb_height, total = 54u + img, y, x;
 -    uint8_t hdr[54], *line;
-+    static int window = -1;
-+    if (s_cfg_state != 2) {
-+        if (window < 0)
-+            window = getenv("RECOMP_FB_WINDOW") != NULL;
-+        if (!window)
-+            return 0;
-+        cfg_load_once();
-+    }
-+    return *(volatile int *)&s_cfg.ui_scale;
++    if (!getenv("RECOMP_FB_WINDOW"))
++        return 1;
++    cfg_load_once();
++    return s_cfg.render_scale;
 +}
  
 -    if (!s_rgb || !s_fb_va)
@@ -24529,7 +24519,22 @@ index cee70c0..170e4b7 100644
 -    hdr[26] = 1; hdr[28] = 24;
 -    memcpy(hdr + 34, &img, 4);
 -    fwrite(hdr, 1, sizeof(hdr), f);
-+static char s_ini[MAX_PATH];
++/* The GPU back end's anisotropic filtering override (RECOMP_ANISOTROPY or
++ * [display] anisotropy): 0 to leave the title's own, else 2, 4, 8 or 16.
++ * Asked for every new texture sampler, so the overlay's changes apply while
++ * playing. */
++int xbox_FramebufferWindowAnisotropy(void)
++{
++    static int window = -1;
++    if (s_cfg_state != 2) {
++        if (window < 0)
++            window = getenv("RECOMP_FB_WINDOW") != NULL;
++        if (!window)
++            return 0;
++        cfg_load_once();
++    }
++    return *(volatile int *)&s_cfg.anisotropy;
++}
  
 -    line = (uint8_t *)calloc(1, row);
 -    for (y = 0; y < s_fb_height; y++) {
@@ -24538,6 +24543,33 @@ index cee70c0..170e4b7 100644
 -            line[x * 3 + 0] = (uint8_t)(src[x] & 0xFF);
 -            line[x * 3 + 1] = (uint8_t)((src[x] >> 8) & 0xFF);
 -            line[x * 3 + 2] = (uint8_t)((src[x] >> 16) & 0xFF);
+-        }
+-        fwrite(line, 1, row, f);
++/* The GPU back end's 2D art upscaling (RECOMP_UI_SCALE or [display]
++ * ui_scale): 0 off, 2 or 4. The textures the title draws its HUD, menus
++ * and fonts with are scaled that much with Super-xBR when first used.
++ * Asked as textures are bound, so the overlay's changes apply while
++ * playing. */
++int xbox_FramebufferWindowUiScale(void)
++{
++    static int window = -1;
++    if (s_cfg_state != 2) {
++        if (window < 0)
++            window = getenv("RECOMP_FB_WINDOW") != NULL;
++        if (!window)
++            return 0;
++        cfg_load_once();
+     }
+-    free(line);
+-    fclose(f);
+-    fprintf(stderr, "  [FBWIN] wrote %s (%ux%u from 0x%08X)\n",
+-            path, s_fb_width, s_fb_height, s_fb_va);
+-    return 0;
++    return *(volatile int *)&s_cfg.ui_scale;
++}
++
++static char s_ini[MAX_PATH];
++
 +/* A short message shown in the title bar for a few seconds, so a key like
 + * F12 says that it did something. Window thread only. */
 +static char  s_notice[128];
@@ -24562,10 +24594,19 @@ index cee70c0..170e4b7 100644
 +    for (e = t + strlen(t); e > t && (e[-1] == ' ' || e[-1] == '\t'); )
 +        *--e = 0;
 +    return t;
-+}
-+
+ }
+ 
+-/* GDI: the frame letterboxed into the client area, like the D3D11
+- * presenter; the borders are cleared when the size changes. */
+-static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
 +static void defaults_line(char *line, char *sec, size_t secn)
-+{
+ {
+-    static LONG lw, lh;
+-    RECT c;
+-    LONG cw, ch, w, h;
+-    GetClientRect(hwnd, &c);
+-    cw = c.right - c.left; ch = c.bottom - c.top;
+-    if (cw <= 0 || ch <= 0)
 +    char *eq, *c = strchr(line, ';');
 +    if (c)
 +        *c = 0;
@@ -24577,8 +24618,15 @@ index cee70c0..170e4b7 100644
 +        if (close)
 +            *close = 0;
 +        snprintf(sec, secn, "%s", trim(line + 1));
-+        return;
-+    }
+         return;
+-    if (cw != lw || ch != lh) {
+-        FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
+-        lw = cw; lh = ch;
+     }
+-    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
+-        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
+-    } else {
+-        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
 +    if (!(eq = strchr(line, '=')) || s_ndefs >= MAX_DEFAULTS)
 +        return;
 +    *eq = 0;
@@ -24609,92 +24657,64 @@ index cee70c0..170e4b7 100644
 +            line[len] = 0;
 +            len = 0;
 +            defaults_line(line, cur, sizeof cur);
-         }
--        fwrite(line, 1, row, f);
++        }
 +        if (s_ndefs)
 +            fprintf(stderr, "  [FBWIN] %d project defaults\n", s_ndefs);
-     }
--    free(line);
--    fclose(f);
--    fprintf(stderr, "  [FBWIN] wrote %s (%ux%u from 0x%08X)\n",
--            path, s_fb_width, s_fb_height, s_fb_va);
--    return 0;
-+    for (i = 0; i < s_ndefs; i++)
-+        if (!_stricmp(s_defs[i].sec, sec) && !_stricmp(s_defs[i].key, key))
-+            return s_defs[i].val;
-+    return NULL;
- }
- 
--/* GDI: the frame letterboxed into the client area, like the D3D11
-- * presenter; the borders are cleared when the size changes. */
--static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
-+static void cfg_str_in(const char *sec, const char *env, const char *key,
-+                       const char *def, char *out, DWORD n)
- {
--    static LONG lw, lh;
--    RECT c;
--    LONG cw, ch, w, h;
--    GetClientRect(hwnd, &c);
--    cw = c.right - c.left; ch = c.bottom - c.top;
--    if (cw <= 0 || ch <= 0)
-+    const char *v = s_defaults_only ? NULL : getenv(env);
-+    const char *project = defaults_get(sec, key);
-+    if (project)
-+        def = project;
-+    if (v && *v) {
-+        snprintf(out, n, "%s", v);
-         return;
--    if (cw != lw || ch != lh) {
--        FillRect(hdc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
--        lw = cw; lh = ch;
--    }
--    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
--        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
--    } else {
--        h = ch; w = (LONG)((long long)ch * s_fb_width / s_fb_height);
      }
 -    SetStretchBltMode(hdc, HALFTONE);
 -    SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
 -    StretchDIBits(hdc, (cw - w) / 2, (ch - h) / 2, w, h,
 -                  0, 0, (int)s_fb_width, (int)s_fb_height,
 -                  s_rgb, bi, DIB_RGB_COLORS, SRCCOPY);
++    for (i = 0; i < s_ndefs; i++)
++        if (!_stricmp(s_defs[i].sec, sec) && !_stricmp(s_defs[i].key, key))
++            return s_defs[i].val;
++    return NULL;
+ }
+ 
+-/* The converted frame in s_rgb, on screen: D3D11 when it is up (which waits
+- * for vsync, so returns 1 when the loop is already paced), else GDI. */
+-static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
++static void cfg_str_in(const char *sec, const char *env, const char *key,
++                       const char *def, char *out, DWORD n)
+ {
+-    if (gpu_present_active())
+-        return gpu_present_frame(s_rgb);
+-    gdi_blit(hwnd, hdc, bi);
+-    return 0;
++    const char *v = s_defaults_only ? NULL : getenv(env);
++    const char *project = defaults_get(sec, key);
++    if (project)
++        def = project;
++    if (v && *v) {
++        snprintf(out, n, "%s", v);
++        return;
++    }
 +    if (s_ini[0] && !s_defaults_only)
 +        GetPrivateProfileStringA(sec, key, def, out, n, s_ini);
 +    else
 +        snprintf(out, n, "%s", def);
  }
  
--/* The converted frame in s_rgb, on screen: D3D11 when it is up (which waits
-- * for vsync, so returns 1 when the loop is already paced), else GDI. */
--static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
+-static DWORD WINAPI fb_thread(LPVOID unused)
 +static void cfg_str(const char *env, const char *key, const char *def,
 +                    char *out, DWORD n)
- {
--    if (gpu_present_active())
--        return gpu_present_frame(s_rgb);
--    gdi_blit(hwnd, hdc, bi);
--    return 0;
-+    cfg_str_in("display", env, key, def, out, n);
- }
- 
--static DWORD WINAPI fb_thread(LPVOID unused)
-+static int cfg_int_in(const char *sec, const char *env, const char *key, int def)
  {
 -    HWND hwnd;
 -    HDC hdc;
 -    BITMAPINFO bi;
 -    RECT r;
 -    int fb_pinned;
++    cfg_str_in("display", env, key, def, out, n);
++}
+ 
+-    (void)unused;
++static int cfg_int_in(const char *sec, const char *env, const char *key, int def)
++{
 +    char buf[32], dflt[16];
 +    snprintf(dflt, sizeof dflt, "%d", def);
 +    cfg_str_in(sec, env, key, dflt, buf, sizeof buf);
 +    return atoi(buf);
-+}
- 
--    (void)unused;
-+static int cfg_int(const char *env, const char *key, int def)
-+{
-+    return cfg_int_in("display", env, key, def);
 +}
  
 -    {
@@ -24725,10 +24745,76 @@ index cee70c0..170e4b7 100644
 -            if (scale <= 1 || (r.right - r.left <= work.right - work.left
 -                               && r.bottom - r.top <= work.bottom - work.top))
 -                break;
+-        }
+-        hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
+-                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+-                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
+-                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
+-                               r.right - r.left, r.bottom - r.top,
+-                               NULL, NULL, GetModuleHandleA(NULL), NULL);
+-    }
+-    if (!hwnd) {
+-        InterlockedExchange(&s_fb_running, 0);
+-        return 0;
+-    }
+-    hdc = GetDC(hwnd);
+-    {
+-        const char *fs = getenv("RECOMP_FULLSCREEN");
+-        if (fs && *fs && *fs != '0')
+-            fb_toggle_fullscreen(hwnd);
+-    }
++static int cfg_int(const char *env, const char *key, int def)
++{
++    return cfg_int_in("display", env, key, def);
++}
++
 +static int file_exists(const char *p)
 +{
 +    DWORD a = GetFileAttributesA(p);
 +    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
++}
++
++/* Options of the game's own (game_options.h): the Gameplay tab. The values
++ * are read by the title's threads, so each is one aligned int. */
++static const XboxGameOption *s_game_opts;
++static int s_game_nopts;
++static volatile LONG s_game_val[XBOX_GAME_OPTIONS_MAX];
++static void (*s_game_changed)(int opt, int value);
++
++void xbox_FramebufferSetGameOptions(const XboxGameOption *opts, int count,
++                                    void (*changed)(int opt, int value))
++{
++    s_game_opts = opts;
++    s_game_nopts = !opts || count < 0 ? 0
++                 : count > XBOX_GAME_OPTIONS_MAX ? XBOX_GAME_OPTIONS_MAX : count;
++    s_game_changed = changed;
++}
++
++int xbox_FramebufferGameOption(int opt)
++{
++    return opt >= 0 && opt < s_game_nopts ? (int)s_game_val[opt] : 0;
++}
++
++static int game_opt_count(int k)
++{
++    return s_game_opts[k].names ? s_game_opts[k].count : 2;
++}
++
++/* The game's own options: RECOMP_GAMEPLAY_<KEY>, else [gameplay] key, else 0. */
++static void game_opts_load(void)
++{
++    int k, v;
++    size_t i;
++    for (k = 0; k < s_game_nopts; k++) {
++        char env[80];
++        if (!s_game_opts[k].key)
++            continue;
++        snprintf(env, sizeof env, "RECOMP_GAMEPLAY_%s", s_game_opts[k].key);
++        for (i = 0; env[i]; i++)
++            env[i] = (char)toupper((unsigned char)env[i]);
++        v = cfg_int_in("gameplay", env, s_game_opts[k].key, s_game_opts[k].def);
++        s_game_val[k] = v > 0 && v < game_opt_count(k) ? v : 0;
++    }
 +}
 +
 +static void cfg_load_into(struct fb_cfg *c)
@@ -24763,15 +24849,8 @@ index cee70c0..170e4b7 100644
 +                        s_ini[0] = 0;
 +                }
 +            }
-         }
--        hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
--                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
--                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
--                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
--                               r.right - r.left, r.bottom - r.top,
--                               NULL, NULL, GetModuleHandleA(NULL), NULL);
-     }
--    if (!hwnd) {
++        }
++    }
 +
 +    c->vsync = cfg_int("RECOMP_VSYNC", "vsync", 1) != 0;
 +    /* mode, or the older fullscreen=1 meaning Borderless */
@@ -24818,6 +24897,8 @@ index cee70c0..170e4b7 100644
 +    if (c->volume < 0) c->volume = 0;
 +    if (c->volume > 100) c->volume = 100;
 +    c->fps60 = cfg_int_in("game", "RECOMP_60FPS", "fps60", 0) != 0;
++    if (!s_defaults_only)
++        game_opts_load();
 +    c->skip_intros = cfg_int_in("game", "RECOMP_SKIP_INTROS", "skip_intros", 0) != 0;
 +    c->render_scale = cfg_int("RECOMP_RENDER_SCALE", "render_scale", 1);
 +    if (c->render_scale < 1)
@@ -25397,8 +25478,8 @@ index cee70c0..170e4b7 100644
 +    case WM_CLOSE:
 +    case WM_DESTROY:
 +        InterlockedExchange(&s_fb_closed, 1);
-         InterlockedExchange(&s_fb_running, 0);
-         return 0;
++        InterlockedExchange(&s_fb_running, 0);
++        return 0;
 +
 +    case WM_SIZE:
 +        InterlockedExchange(&s_resized, 1);
@@ -25647,13 +25728,24 @@ index cee70c0..170e4b7 100644
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_FOCUSPAUSE, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
 +       OV_PLAY, OV_SETTINGS, OV_BACK, OV_REFRESH, OV_DEFAULTS, OV_SHADER, OV_SQUARE, OV_SKIPINTRO,
-+       OV_PSPADS, OV_VOLUME, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_FPS60, OV_PORTS, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
++       OV_PSPADS, OV_VOLUME, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_FPS60, OV_PORTS, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1,
++       OV_GAME0, OV_GAMELAST = OV_GAME0 + XBOX_GAME_OPTIONS_MAX - 1, OV_ITEMS };
 +#define OV_MAX_ROWS 24
 +
-+enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_ABOUT, PG_COUNT };
++enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_GAME, PG_SYSTEM, PG_ABOUT, PG_COUNT };
 +static const char *const s_page_names[PG_COUNT] = {
-+    "Display", "Graphics", "Controls", "System", "About"
++    "Display", "Graphics", "Controls", "Gameplay", "System", "About"
 +};
++
++/* Gameplay is there only for a game with options of its own. */
++static int page_shown(int page)
++{
++    return page != PG_GAME || s_game_nopts > 0;
++}
++static int pages_shown(void)
++{
++    return PG_COUNT - (s_game_nopts > 0 ? 0 : 1);
++}
 +
 +/* The renderer and widescreen picked in the overlay. The back end is chosen
 + * once and the title reads its video settings once, so during play a new
@@ -25986,6 +26078,13 @@ index cee70c0..170e4b7 100644
 +        rows[n++] = OV_SQUARE;
 +        rows[n++] = OV_DEFAULTS;
 +        break;
++    case PG_GAME: {
++        int k;
++        for (k = 0; k < s_game_nopts; k++)
++            rows[n++] = OV_GAME0 + k;
++        rows[n++] = OV_DEFAULTS;
++        break;
++    }
 +    case PG_ABOUT: {
 +        int k, c = fb_about_count();
 +        for (k = 0; k < c; k++)
@@ -26064,6 +26163,13 @@ index cee70c0..170e4b7 100644
 +{
 +    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST) {
 +        *label = fb_about_item(i - OV_ABOUT0, s_about_version, value, n);
++        return;
++    }
++    if (i >= OV_GAME0 && i <= OV_GAMELAST) {
++        const XboxGameOption *o = &s_game_opts[i - OV_GAME0];
++        int v = (int)s_game_val[i - OV_GAME0];
++        *label = o->label;
++        snprintf(value, n, "%s", o->action ? "" : o->names ? o->names[v] : v ? "On" : "Off");
 +        return;
 +    }
 +    static const char *const labels[OV_ITEMS] = {
@@ -26185,6 +26291,8 @@ index cee70c0..170e4b7 100644
 +{
 +    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST)
 +        return fb_about_help(i - OV_ABOUT0);
++    if (i >= OV_GAME0 && i <= OV_GAMELAST)
++        return s_game_opts[i - OV_GAME0].help;
 +    static const char *const help[OV_ITEMS] = {
 +        "Windowed, Borderless (the desktop's resolution) or Fullscreen (the resolution below). Alt+Enter or F11 also switch.",
 +        "The monitor the game shows on, numbered as Windows numbers them.",
@@ -26281,6 +26389,15 @@ index cee70c0..170e4b7 100644
 +    ok &= WritePrivateProfileStringA("display", "frame_gen", frame_gen_name(s_cfg.frame_gen), s_ini);
 +    if (s_offer60)
 +        ok &= WritePrivateProfileStringA("game", "fps60", s_cfg.fps60 ? "1" : "0", s_ini);
++    {
++        int k;
++        for (k = 0; k < s_game_nopts; k++) {
++            if (!s_game_opts[k].key)
++                continue;
++            snprintf(v, sizeof v, "%d", (int)s_game_val[k]);
++            ok &= WritePrivateProfileStringA("gameplay", s_game_opts[k].key, v, s_ini);
++        }
++    }
 +    ok &= WritePrivateProfileStringA("input", "rumble", xbox_InputGetRumble() ? "1" : "0", s_ini);
 +    snprintf(v, sizeof v, "%d", xbox_InputGetDeadZone());
 +    ok &= WritePrivateProfileStringA("input", "deadzone", v, s_ini);
@@ -26371,11 +26488,34 @@ index cee70c0..170e4b7 100644
 +        SetEvent(s_launcher_play);
 +}
 +
++void xbox_FramebufferSetGameOption(int opt, int value)
++{
++    if (opt < 0 || opt >= s_game_nopts || s_game_opts[opt].action)
++        return;
++    if (value < 0 || value >= game_opt_count(opt))
++        value = 0;
++    InterlockedExchange(&s_game_val[opt], value);
++    if (s_game_changed)
++        s_game_changed(opt, value);
++    s_ov.dirty = 1;                     /* the menu shows it; saved with the menu */
++}
++
 +static void ov_change(HWND hwnd, int dir)
 +{
 +    int i;
 +    if (s_launcher == LAUNCHER_CARD)    /* a list: left and right do nothing */
 +        return;
++    i = ov_current() - OV_GAME0;
++    if (i >= 0 && i < s_game_nopts) {
++        int count = game_opt_count(i);
++        if (s_game_opts[i].action)
++            return;
++        InterlockedExchange(&s_game_val[i], (s_game_val[i] + count + (dir < 0 ? -1 : 1)) % count);
++        if (s_game_changed)
++            s_game_changed(i, (int)s_game_val[i]);
++        s_ov.dirty = 1;
++        return;
++    }
 +    switch (ov_current()) {
 +    case OV_DISPMODE:
 +    case OV_MONITOR:
@@ -26531,6 +26671,13 @@ index cee70c0..170e4b7 100644
 +        xbox_InputSetSquareStick(d.square);
 +        xbox_InputSetPlayStation(d.playstation);
 +        break;
++    case PG_GAME: {
++        int k;
++        for (k = 0; k < s_game_nopts; k++)
++            if (s_game_opts[k].key)
++                xbox_FramebufferSetGameOption(k, s_game_opts[k].def);
++        break;
++    }
 +    default:
 +        s_cfg.volume = d.volume;
 +        volume_apply();
@@ -26600,7 +26747,9 @@ index cee70c0..170e4b7 100644
 +{
 +    if (s_launcher == LAUNCHER_CARD)
 +        return;
-+    s_ov.page = (s_ov.page + PG_COUNT + dir) % PG_COUNT;
++    do {
++        s_ov.page = (s_ov.page + PG_COUNT + dir) % PG_COUNT;
++    } while (!page_shown(s_ov.page) && (dir = dir < 0 ? -1 : 1) != 0);
 +    s_ov.sel = 0;
 +    s_ov.dirty = 1;
 +}
@@ -27118,6 +27267,8 @@ index cee70c0..170e4b7 100644
 +{
 +    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST)
 +        return fb_about_group(i - OV_ABOUT0);
++    if (i >= OV_GAME0 && i <= OV_GAMELAST)
++        return s_game_opts[i - OV_GAME0].group;
 +    switch (i) {
 +    case OV_DISPMODE: case OV_MONITOR: case OV_RESOLUTION: case OV_REFRESH: case OV_APPLY:
 +        return "Window";
@@ -27193,7 +27344,7 @@ index cee70c0..170e4b7 100644
 +{
 +    int p, h, most = 0;
 +    for (p = 0; p < PG_COUNT; p++)
-+        if ((h = ov_list_h(p, row, hrow)) > most)
++        if (page_shown(p) && (h = ov_list_h(p, row, hrow)) > most)
 +            most = h;
 +    return most + row;
 +}
@@ -27468,7 +27619,7 @@ index cee70c0..170e4b7 100644
 +        ov_fill(&r, s_th.side);
 +        {
 +            int gh = fh * 11 / 10, gy = r.top + (tab_h - gh) / 2, ew = fh * 3;
-+            int span = pw - ew * 2, tx = p.left + ew;
++            int span = pw - ew * 2, tx = p.left + ew, col = 0, cols = pages_shown();
 +            SelectObject(s_ov.dc, finef);
 +            ui_prompt(s_ov.dc, p.left + pad * 3 / 4, gy, gh, mode, UI_BTN_LB, "", s_th.text, s_th.dim);
 +            ui_prompt(s_ov.dc, p.right - ew + pad * 3 / 4, gy, gh, mode, UI_BTN_RB, "", s_th.text, s_th.dim);
@@ -27477,7 +27628,12 @@ index cee70c0..170e4b7 100644
 +            for (i = 0; i < PG_COUNT; i++) {
 +                int on = i == s_ov.page;
 +                RECT t;
-+                SetRect(&t, tx + span * i / PG_COUNT, p.top + bar, tx + span * (i + 1) / PG_COUNT, p.top + bar + tab_h);
++                if (!page_shown(i)) {       /* keeps its place, so tab_hit is by page */
++                    SetRectEmpty(&s_ov.tab_hit[s_ov.ntab_hit++]);
++                    continue;
++                }
++                SetRect(&t, tx + span * col / cols, p.top + bar, tx + span * (col + 1) / cols, p.top + bar + tab_h);
++                col++;
 +                s_ov.tab_hit[s_ov.ntab_hit++] = t;
 +                if (on) {
 +                    RECT edge;
@@ -28364,8 +28520,7 @@ index cee70c0..170e4b7 100644
 +        d3d.g_have = 1;
 +        if (s_cfg.frame_gen)
 +            fg_push();
-     }
--    hdc = GetDC(hwnd);
++    }
 +    return d3d.g_have;
 +}
 +
@@ -29439,10 +29594,7 @@ index cee70c0..170e4b7 100644
 +    cfg_load_once();
 +    frame_event();
 +    xbox_vblank_notify = vblank_notify;     /* each guest vblank wakes this thread */
-     {
--        const char *fs = getenv("RECOMP_FULLSCREEN");
--        if (fs && *fs && *fs != '0')
--            fb_toggle_fullscreen(hwnd);
++    {
 +        WNDCLASSA wc;
 +        memset(&wc, 0, sizeof(wc));
 +        wc.lpfnWndProc   = fb_wndproc;
@@ -29453,7 +29605,7 @@ index cee70c0..170e4b7 100644
 +        wc.hIcon         = LoadIconA(wc.hInstance, "RECOMP_ICON");
 +        wc.lpszClassName = "XboxRecompFramebuffer";
 +        RegisterClassA(&wc);
-     }
++    }
 +    /* window_scale times the frame, shrunk by whole steps to fit the
 +     * primary's work area so the title bar stays on screen. */
 +    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
@@ -29471,7 +29623,7 @@ index cee70c0..170e4b7 100644
  
      memset(&bi, 0, sizeof(bi));
      bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
-@@ -557,37 +5423,198 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -557,37 +5544,198 @@ static DWORD WINAPI fb_thread(LPVOID unused)
      bi.bmiHeader.biCompression = BI_RGB;
  
      s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
@@ -29685,7 +29837,7 @@ index cee70c0..170e4b7 100644
          }
          {
              /* One dump a few seconds in, so the title has had time to render
-@@ -599,45 +5626,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +5747,95 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -29801,7 +29953,7 @@ index cee70c0..170e4b7 100644
      return 0;
  }
  
-@@ -645,7 +5722,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +5843,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -29810,7 +29962,7 @@ index cee70c0..170e4b7 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +5733,70 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +5854,70 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
@@ -34656,6 +34808,56 @@ index 0000000..4e0b3d5
 +  cR=ASatH2(nR+AGtZeroH2(dit-rR)*AH2_(1.0/1023.0));
 +  cG=ASatH2(nG+AGtZeroH2(dit-rG)*AH2_(1.0/1023.0));
 +  cB=ASatH2(nB+AGtZeroH2(dit-rB)*AH2_(1.0/1023.0));}
++#endif
+diff --git a/src/video/game_options.h b/src/video/game_options.h
+new file mode 100644
+index 0000000..8b50452
+--- /dev/null
++++ b/src/video/game_options.h
+@@ -0,0 +1,44 @@
++/* Options of the game's own in the settings menu: a Gameplay tab beside the
++ * toolkit's, shown only when the game registers some. They are kept under
++ * [gameplay] in the settings ini, never in the title's saves. */
++#ifndef XBOX_GAME_OPTIONS_H
++#define XBOX_GAME_OPTIONS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define XBOX_GAME_OPTIONS_MAX 14
++
++typedef struct {
++    const char *key;            /* its ini key; NULL for an action */
++    const char *label;
++    const char *group;          /* the small heading it sits under */
++    const char *help;           /* the description beside the list */
++    const char *const *names;   /* a choice's values; NULL for an on/off switch */
++    int count;                  /* how many names */
++    const char *(*action)(void);/* a row that does something when pressed
++                                 * instead of holding a value. Returns the
++                                 * status line to show, or NULL */
++    int def;                    /* its value when the ini has none (0 if left out) */
++} XboxGameOption;
++
++/* Register the options: opts must stay valid. Call before
++ * xbox_FramebufferSettingsLoad, which reads their saved values. changed runs
++ * on the window's thread each time the player changes one (not for the values
++ * read at start: ask xbox_FramebufferGameOption for those). On the launcher
++ * that is before the title's memory exists. An option starts at its def. */
++void xbox_FramebufferSetGameOptions(const XboxGameOption *opts, int count,
++                                    void (*changed)(int opt, int value));
++
++/* An option's current value: 0 or 1 for a switch, else an index into names. */
++int xbox_FramebufferGameOption(int opt);
++
++/* Set one from the game, as a hotkey does (any thread): the change callback
++ * runs, and the value is saved with the settings the next time they are. */
++void xbox_FramebufferSetGameOption(int opt, int value);
++
++#ifdef __cplusplus
++}
++#endif
 +#endif
 diff --git a/src/video/librashader.h b/src/video/librashader.h
 new file mode 100644

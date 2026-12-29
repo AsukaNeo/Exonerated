@@ -498,6 +498,111 @@ static void dr_native60(void)
         *rate = 0x42700000u;
 }
 
+/* ---- [cq1] Conquest money options (Settings > Gameplay) ------------------
+ *
+ * After a Conquest match the game (sub_00034440, and sub_000EDF90 for the
+ * challenges) makes each message on the Conquest screen with sub_000EE140:
+ * ecx is its amount, the stack holds the message's ID, a flag, the prize and
+ * two more. The amount is written into the message's text and is what's paid
+ * or charged when it is opened, so changing it here keeps both the same.
+ *
+ *   0x09-0x0D  a sponsor signs           ecx paid
+ *   0x0E-0x13  a sponsor's extra bonus   ecx paid
+ *   0x28A      a shutout                 ecx shown, but never paid
+ *   0x3C-0x3F  a challenge match         ecx the team, third argument the prize
+ *   0x65-0x69  an enhancement offer      ecx its price
+ *
+ * Loading a save makes its messages again through the same function, with
+ * the amounts already changed, so only the two callers above count. The bets
+ * and the match prize are left alone.
+ *
+ * The shutout message says "bonus awarded", yet the game adds nothing to the
+ * money (0x563980) then or when it is read. DR_OPT_SHUTOUT adds it here,
+ * before the caller reads the money to add the match prize. */
+#include "game_options.h"       /* the toolkit's Gameplay tab */
+
+enum { DR_OPT_PRIZES, DR_OPT_SHUTOUT, DR_OPT_PRICES, DR_OPT_OFFERS, DR_OPT_COUNT };
+
+static const char *const dr_prize_names[] = { "Half", "Normal", "Double", "Triple", "5x" };
+static const int dr_prize_pct[] = { 50, 100, 200, 300, 500 };
+static const char *const dr_price_names[] = { "Free", "Half", "Normal", "Double" };
+static const int dr_price_pct[] = { 0, 50, 100, 200 };
+static const char *const dr_offer_names[] = { "Once each", "Keep coming" };
+
+static const XboxGameOption dr_options[DR_OPT_COUNT] = {
+    { "bonus_prizes", "Bonus prizes", "Conquest",
+      "What sponsors, shutouts and challenge matches pay in Conquest. Counts for new "
+      "messages, not ones you already have. The prize for the match itself stays the same.",
+      dr_prize_names, 5, NULL, 1 },
+    { "shutout_pay", "Pay shutout bonuses", "Conquest",
+      "Win without letting in a goal and the game announces a bonus, but never adds it to "
+      "your money. On pays it, after the match.",
+      NULL, 0, NULL, 0 },
+    { "enhancement_prices", "Enhancement prices", "Conquest",
+      "What the performance enhancements you're offered in Conquest cost. Counts for new "
+      "offers, not ones you already have.",
+      dr_price_names, 4, NULL, 2 },
+    { "enhancement_offers", "Enhancement offers", "Conquest",
+      "The game offers each of its five enhancements once in a Conquest. Keep coming "
+      "starts over when you've had all five.",
+      dr_offer_names, 2, NULL, 0 },
+};
+
+void dr_gameplay_init(void)
+{
+    xbox_FramebufferSetGameOptions(dr_options, DR_OPT_COUNT, NULL);
+}
+
+extern void sub_000EE140_gen(void);
+void sub_000EE140(void)
+{
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t from = *(uint32_t *)(mem + g_esp);
+    uint32_t id = *(uint32_t *)(mem + g_esp + 4);
+
+    if ((from >= 0x34440u && from < 0x35472u) || (from >= 0xEDF90u && from < 0xEE131u)) {
+        int prize = dr_prize_pct[xbox_FramebufferGameOption(DR_OPT_PRIZES)];
+        int price = dr_price_pct[xbox_FramebufferGameOption(DR_OPT_PRICES)];
+        uint32_t *amount = NULL, was;
+        int pct = 100;
+
+        if ((id >= 0x09 && id <= 0x13) || id == 0x28A) {
+            amount = &g_ecx;
+            pct = prize;
+        } else if (id >= 0x3C && id <= 0x3F) {
+            amount = (uint32_t *)(mem + g_esp + 0xC);
+            pct = prize;
+        } else if (id >= 0x65 && id <= 0x69) {
+            amount = &g_ecx;
+            pct = price;
+        }
+        if (amount && pct != 100) {
+            was = *amount;
+            *amount = was * (uint32_t)pct / 100;
+            fprintf(stderr, "[CQ1] message 0x%X: %u -> %u\n", id, was, *amount);
+        }
+        if (id == 0x28A && xbox_FramebufferGameOption(DR_OPT_SHUTOUT)) {
+            *(uint32_t *)(mem + 0x563980) += g_ecx;
+            fprintf(stderr, "[CQ1] shutout bonus paid: %u\n", g_ecx);
+        }
+    }
+    sub_000EE140_gen();
+}
+
+/* After a match: 0x563B34 has a bit for each enhancement offered so far, and
+ * with all five set no more come. */
+extern void sub_00034440_gen(void);
+void sub_00034440(void)
+{
+    uint32_t *had = (uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + 0x563B34);
+
+    if ((*had & 0x1F) == 0x1F && xbox_FramebufferGameOption(DR_OPT_OFFERS)) {
+        *had &= ~0x1Fu;
+        fprintf(stderr, "[CQ1] all five enhancements offered: starting over\n");
+    }
+    sub_00034440_gen();
+}
+
 /* [n60] The frame timer (ms in 0x2A7A64), with two corrections while
  * dr_native60 has set the rate: the floor is then 1/59.94 s (16.683 ms), not
  * the game's own 1/60 (16.667, menus) or 2/60.

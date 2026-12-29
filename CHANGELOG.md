@@ -11,7 +11,13 @@ page has the zips.
 - **Settings tabs run across the top**, so LB and RB move left and right along
   them. The text fits itself to the window, and the settings are regrouped:
   everything about smoothness together, and detail apart from picture.
+- **Conquest options**, on a new Gameplay tab: bigger or smaller bonus prizes,
+  cheaper or free performance enhancements, enhancement offers that keep
+  coming, and shutout bonuses that are really paid (the game announces them but
+  never adds the money). All of them start on the game's own values.
 - Changes made in game are saved when you close the menu.
+- **Fixed a rare freeze** where the picture stopped for good after the PC had been
+  too busy for a couple of seconds. The game now carries on.
 - The About tab shows Project page and Report a bug again; the list of ports
   had pushed them off the end.
 - Keys pressed quickly in the menus are no longer lost.
