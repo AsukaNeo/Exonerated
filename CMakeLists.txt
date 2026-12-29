@@ -5,6 +5,9 @@ cmake_minimum_required(VERSION 3.20)
 # it up. See docs/developers.md.
 
 project(deathrow_recomp C)
+if(NOT WIN32)
+    enable_language(CXX)          # the Vulkan back end
+endif()
 # add_compile_definitions(RECOMP_ABI_CHECK)
 
 set(CMAKE_C_STANDARD 11)
@@ -61,6 +64,20 @@ set(GAME_SOURCES
 #   src/recomp/gen/recomp_funcs.h    - extern declarations for all recompiled functions
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
+
+if(NOT WIN32)
+    find_package(OpenSSL REQUIRED)
+    # Linux: its own start, and none of the Windows resources and libraries.
+    add_executable(${PROJECT_NAME} src/main_posix.c src/game_check.c src/recomp_manual.c ${RECOMP_GEN_SOURCES})
+    target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp OpenSSL::Crypto m)
+    target_include_directories(${PROJECT_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
+        ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/templates/runtime)
+    target_compile_options(${PROJECT_NAME} PRIVATE -O2 -fno-strict-aliasing -fwrapv -fms-extensions -w)
+    target_compile_definitions(xbox_video PRIVATE RECOMP_APP_NAME="Exonerated")
+    configure_file(assets/hud_textures.txt ${CMAKE_CURRENT_BINARY_DIR}/hud_textures.txt COPYONLY)
+    return()
+endif()
 
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}

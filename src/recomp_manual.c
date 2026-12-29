@@ -21,6 +21,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#if defined(_WIN32)
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+__declspec(dllimport) int __stdcall GetExitCodeThread(void *h, unsigned long *code);
+__declspec(dllimport) unsigned long __stdcall GetTickCount(void);
+#else
+#include "platform/xbox_winnt.h"
+#endif
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -47,7 +56,6 @@ typedef void (*recomp_func_t)(void);
 /* ── Register state (defined in xbox_memory_layout.c) ──────── */
 
 #include "gen/recomp_types.h"   /* thread-local register model (replaces a plain extern) */
-__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
 extern ptrdiff_t g_xbox_mem_offset;
 
 
@@ -374,8 +382,6 @@ extern void sub_001BF7FE(void);
  * Clearing only the bit stays the last resort: it left the voice listed in
  * au22/au23 (a self-linked hardware list, then a call on a freed voice). */
 #define DSWAIT_MS 20
-__declspec(dllimport) unsigned long long __stdcall GetTickCount64(void);
-__declspec(dllimport) int __stdcall SwitchToThread(void);
 void sub_001C1478(void)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
@@ -822,7 +828,11 @@ static void dr_chk(const char *t)
  * dumped when the guest faults far outside mapped memory (e.g. 0xFFFFFFF8). */
 typedef struct { uint32_t code, flags; void *rec, *addr; uint32_t np; uintptr_t info[15]; } DrExcRec;
 typedef struct { DrExcRec *rec; void *ctx; } DrExcPtrs;
+#if defined(_WIN32)
 __declspec(dllimport) void * __stdcall AddVectoredExceptionHandler(unsigned long first, long (__stdcall *h)(DrExcPtrs *));
+#else
+#define AddVectoredExceptionHandler(first, h) ((void)(h))
+#endif
 typedef struct { unsigned long tid; uint32_t ra, h, f, p, h8, h4; } DrFree;
 static DrFree dr_ring[64];
 static volatile long dr_ri;
@@ -923,7 +933,6 @@ static void dr_sw(const char *t, uint32_t ra, uint32_t e0, uint32_t a1)
  * The toolkit's ObReferenceObjectByHandle returns a NULL object, so the XAPI
  * code always reports STILL_ACTIVE (0x103) and the game waits forever for a
  * finished thread. Ask the host instead. */
-__declspec(dllimport) int __stdcall GetExitCodeThread(void *h, unsigned long *code);
 extern void sub_0018E661_gen(void);
 extern void *xbox_ResolveHandleToken(unsigned int token);
 void sub_0018E661(void)
@@ -934,7 +943,11 @@ void sub_0018E661(void)
     sub_0018E661_gen();
     if (g_eax && p && p < 0x08000000u && *(uint32_t *)(mem + p) == 0x103u) {
         static int n;
+#if defined(_WIN32)
         unsigned long code = 0x103;
+#else
+        DWORD code = 0x103;
+#endif
         int ok = GetExitCodeThread(xbox_ResolveHandleToken(h), &code);
         if (n < 6 && (n++, 1))
             fprintf(stderr, "[EXITCODE] h=%08X host_ok=%d code=%lX\n", h, ok, code);
@@ -1006,7 +1019,6 @@ void sub_001197B0(void)
 /* DIAG: per-item lookup inside the failing anim-map loop (sub_000A64F0). */
 
 /* DIAG: match runner (BDAIngame init + match loop). */
-__declspec(dllimport) unsigned long __stdcall GetTickCount(void);
 
 /* DirectSound DSP command doorbell (sub_001BF00C writes 3 to base+0x810 and
  * spins until the DSP clears it). Logs the address for RECOMP_APU_DSP_ACK.

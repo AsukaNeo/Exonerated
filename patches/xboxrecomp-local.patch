@@ -1,19 +1,21 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 6138405..2d81120 100644
+index 6138405..caa4cf4 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1,6 +1,11 @@
+@@ -1,5 +1,13 @@
  cmake_minimum_required(VERSION 3.20)
  project(xboxrecomp VERSION 0.14.0 LANGUAGES C)
- 
++if(NOT WIN32)
++    enable_language(CXX)          # the Vulkan back end
++endif()
++
 +# C++ for the D3D11 back end of the pushbuffer executor (nv2a_gpu_d3d11.cpp).
 +if(WIN32)
 +    enable_language(CXX)
 +endif()
-+
+ 
  # Xbox Static Recompilation Runtime Library
  # Provides link-time libraries for statically recompiled Xbox games.
- # Pattern: extract emulator subsystems (xemu) into reusable static libraries.
 diff --git a/NOTICE b/NOTICE
 index a47ab74..f58482f 100644
 --- a/NOTICE
@@ -3022,10 +3024,10 @@ index 260fa3f..baf6973 100644
  /* The POSIX SDL presenter owns event pumping while its main-thread window is
   * active, and keeps SDL alive at shutdown while controller handles are open. */
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index 84634eb..533db24 100644
+index 84634eb..c1efbbe 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
-@@ -1,69 +1,170 @@
+@@ -1,69 +1,195 @@
 -cmake_minimum_required(VERSION 3.20)
 -
 -# Xbox Kernel Replacement Layer
@@ -3250,6 +3252,31 @@ index 84634eb..533db24 100644
 +    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
 +    find_package(OpenSSL REQUIRED)
 +    target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
++    # The Vulkan back end, presenting through the SDL window's surface
++    # (vk/nv2a_vk_present.inl). clang only: __declspec(uuid) and __uuidof.
++    option(XBOXRECOMP_VULKAN "The pushbuffer executor's Vulkan back end" ON)
++    find_path(XBOXRECOMP_VK_INCLUDE vulkan/vulkan.h)
++    find_package(glslang CONFIG QUIET)
++    if(XBOXRECOMP_VULKAN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND XBOXRECOMP_VK_INCLUDE AND glslang_FOUND)
++        message(STATUS "xbox_kernel: Vulkan back end on (${XBOXRECOMP_VK_INCLUDE}, glslang ${glslang_VERSION})")
++        set(_vk_sources vk/nv2a_gpu_vulkan.cpp vk/nv2a_gpu_dispatch.cpp vk/nv2a_vk_d3d11.cpp)
++        target_sources(xbox_kernel PRIVATE ${_vk_sources} vk/vk_dyn.c
++            texscale/nv2a_texscale.c texscale/nv2a_texmip.c)
++        # A system include folder named again breaks the C++ library's own.
++        set(_vk_inc "${CMAKE_CURRENT_SOURCE_DIR}/vk/posix")
++        if(NOT XBOXRECOMP_VK_INCLUDE STREQUAL "/usr/include")
++            list(APPEND _vk_inc "${XBOXRECOMP_VK_INCLUDE}")
++        endif()
++        set_source_files_properties(${_vk_sources} PROPERTIES
++            INCLUDE_DIRECTORIES "${_vk_inc}"
++            COMPILE_OPTIONS "-std=c++17;-fms-extensions;-msse4.1;-Wno-everything")
++        target_link_libraries(xbox_kernel PRIVATE glslang::glslang glslang::SPIRV
++            glslang::glslang-default-resource-limits ${CMAKE_DL_LIBS})
++        target_compile_definitions(xbox_kernel PRIVATE XBOXRECOMP_HAVE_VULKAN=1)
++        set_property(GLOBAL PROPERTY XBOXRECOMP_VULKAN_OK 1)
++    else()
++        message(STATUS "xbox_kernel: Vulkan back end off (needs clang, Vulkan headers and glslang)")
++    endif()
 +endif()
 +
 +if(MSVC)
@@ -3329,10 +3356,29 @@ index 1259d2e..d835623 100644
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..a42a599 100644
+index 2c61727..4c2ed56 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
-@@ -94,8 +94,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
+@@ -25,6 +25,18 @@
+  *   different parameter layouts (pointer vs value), so each needs its own bridge.
+  */
+ 
++#if !defined(_WIN32)
++#include <pthread.h>
++#include <time.h>
++#include <errno.h>
++#include <signal.h>
++#include <unistd.h>
++#if defined(__linux__)
++#include <linux/perf_event.h>
++#include <linux/hw_breakpoint.h>
++#include <sys/syscall.h>
++#endif
++#endif
+ #include "kernel.h"
+ #include "guest_vmem.h"
+ #include "kernel_missing.h"
+@@ -94,8 +106,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
          return 0;
      if (end <= mapped)
          return 1;
@@ -3348,7 +3394,7 @@ index 2c61727..a42a599 100644
  }
  
  /* STATUS_ACCESS_VIOLATION is what NT answers for a user buffer it cannot
-@@ -268,6 +273,38 @@ static void kernel_data_init(void)
+@@ -268,6 +285,38 @@ static void kernel_data_init(void)
          }
      }
  
@@ -3387,7 +3433,7 @@ index 2c61727..a42a599 100644
      /* Object-type exports. Each gets a DISTINCT non-zero value rather than 0.
       *
       * They were all zero, which is wrong twice over: a title that null-checks
-@@ -540,6 +577,21 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
+@@ -540,6 +589,21 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
  #define THOBJ_EXIT_STATUS 0x120u
  #define THOBJ_MAX         256
  #define THOBJ_PER_PAGE    (0x1000u / THOBJ_SIZE)
@@ -3409,7 +3455,7 @@ index 2c61727..a42a599 100644
  
  static uint32_t s_thobj_va[THOBJ_MAX];     /* 0 = slot never carved */
  static LONG     s_thobj_refs[THOBJ_MAX];   /* 0 = free */
-@@ -603,6 +655,7 @@ static uint32_t thobj_alloc(void)
+@@ -603,6 +667,7 @@ static uint32_t thobj_alloc(void)
          return 0;
      }
      memset(XBOX_TO_NATIVE(va), 0, THOBJ_SIZE);
@@ -3417,7 +3463,7 @@ index 2c61727..a42a599 100644
      BRIDGE_MEM8(va + 0) = 6;                      /* Type: ThreadObject */
      BRIDGE_MEM8(va + 2) = (uint8_t)(THOBJ_SIZE / 4);
      BRIDGE_MEM32(va + 8)  = va + 8;               /* WaitListHead, empty */
-@@ -765,6 +818,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
+@@ -765,6 +830,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
       * neither. */
      xbox_DpcMarkGuestThread();
      xbox_GuestThreadPin("guest-worker");
@@ -3425,7 +3471,7 @@ index 2c61727..a42a599 100644
      guest_cpu_join();
      bridge_run_thread_inline(fn, ctx1, ctx2);
      guest_cpu_part();
-@@ -815,6 +869,15 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
+@@ -815,6 +881,15 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
      HANDLE th, shadow = NULL;
  
      thobj_ref(obj);
@@ -3441,7 +3487,7 @@ index 2c61727..a42a599 100644
      th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
      if (!th) {
          thobj_unref(obj);   /* the thread's own: it never ran */
-@@ -850,6 +913,7 @@ static void bridge_PsCreateSystemThreadEx(void)
+@@ -850,6 +925,7 @@ static void bridge_PsCreateSystemThreadEx(void)
  {
      uint32_t xbox_handle_ptr = STACK_ARG(0);
      uint32_t tls_size        = STACK_ARG(3);
@@ -3449,7 +3495,7 @@ index 2c61727..a42a599 100644
      uint32_t start_context1  = STACK_ARG(5);
      uint32_t start_context2  = STACK_ARG(6);
      uint32_t start_routine   = STACK_ARG(9);
-@@ -867,6 +931,17 @@ static void bridge_PsCreateSystemThreadEx(void)
+@@ -867,6 +943,17 @@ static void bridge_PsCreateSystemThreadEx(void)
      if (xbox_handle_ptr) {
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0001;  /* fake handle */
      }
@@ -3467,7 +3513,7 @@ index 2c61727..a42a599 100644
  
      /* Call the start routine synchronously through the recomp dispatch.
       * Xbox thread start routines receive two parameters:
-@@ -1013,10 +1088,71 @@ static void bridge_NtClose(void)
+@@ -1013,10 +1100,71 @@ static void bridge_NtClose(void)
   * pages back: MechAssault crashed zeroing a fresh buffer whose pages it had
   * marked PAGE_READONLY before freeing them. The allocator makes the pages
   * writable before it zeroes them; this applies the requested protection. */
@@ -3540,7 +3586,7 @@ index 2c61727..a42a599 100644
  }
  
  /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
-@@ -1173,6 +1309,7 @@ static void bridge_MmFreeContiguousMemory(void)
+@@ -1173,6 +1321,7 @@ static void bridge_MmFreeContiguousMemory(void)
      uint32_t addr = STACK_ARG(0);
      /* Contiguous blocks come from their own arena, not the heap: passing
       * them to xbox_HeapFree found nothing, so none ever came back. */
@@ -3548,7 +3594,7 @@ index 2c61727..a42a599 100644
      if (!xbox_ContiguousFree(addr))
          xbox_HeapFree(addr);
      g_eax = 0;
-@@ -1779,6 +1916,113 @@ static void bridge_ExQueryNonVolatileSetting(void)
+@@ -1779,6 +1928,113 @@ static void bridge_ExQueryNonVolatileSetting(void)
      g_eax = (uint32_t)st;
  }
  
@@ -3662,7 +3708,7 @@ index 2c61727..a42a599 100644
  /* HalReturnToFirmware(Routine) - the title asking to reboot or quit.
   *
   * It never returns on hardware. Returning here would let the game run on past
-@@ -1875,6 +2119,49 @@ static void bridge_HalReturnToFirmware(void)
+@@ -1875,6 +2131,49 @@ static void bridge_HalReturnToFirmware(void)
                      waited);
      }
  
@@ -3712,7 +3758,7 @@ index 2c61727..a42a599 100644
      xbox_HalReturnToFirmware(routine);
  }
  
-@@ -2031,7 +2318,128 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
+@@ -2031,7 +2330,152 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
      return h;
  }
  
@@ -3769,6 +3815,7 @@ index 2c61727..a42a599 100644
 + * the lock and sleeps on the condition atomically, and a setter takes the
 + * lock after writing the state, so a wake cannot fall between the two. The
 + * 2 ms timeout still catches a state the title wrote itself. */
++#if defined(_WIN32)
 +static SRWLOCK s_ke1_lock = SRWLOCK_INIT;
 +static CONDITION_VARIABLE s_ke1_cv = CONDITION_VARIABLE_INIT;
 +
@@ -3786,6 +3833,29 @@ index 2c61727..a42a599 100644
 +        SleepConditionVariableSRW(&s_ke1_cv, &s_ke1_lock, 2, 0);
 +    ReleaseSRWLockExclusive(&s_ke1_lock);
 +}
++#else
++static pthread_mutex_t s_ke1_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_ke1_cv = PTHREAD_COND_INITIALIZER;
++
++static void ke1_wake(void)
++{
++    pthread_mutex_lock(&s_ke1_lock);
++    pthread_mutex_unlock(&s_ke1_lock);
++    pthread_cond_broadcast(&s_ke1_cv);
++}
++
++static void ke1_sleep(volatile LONG *state)
++{
++    struct timespec until;
++    clock_gettime(CLOCK_REALTIME, &until);
++    until.tv_nsec += 2000000;
++    if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
++    pthread_mutex_lock(&s_ke1_lock);
++    if (*state == 0)
++        pthread_cond_timedwait(&s_ke1_cv, &s_ke1_lock, &until);
++    pthread_mutex_unlock(&s_ke1_lock);
++}
++#endif
 +
 +static uint32_t ke1_wait(uint32_t va, int type, uint32_t timeout_ptr)
 +{
@@ -3842,7 +3912,7 @@ index 2c61727..a42a599 100644
  static void bridge_KeSetEvent(void)
  {
      uint32_t guest_va = STACK_ARG(0);
-@@ -2053,6 +2461,16 @@ static void bridge_KeSetEvent(void)
+@@ -2053,6 +2497,16 @@ static void bridge_KeSetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -3859,7 +3929,7 @@ index 2c61727..a42a599 100644
      if (!h)
          h = bridge_resolve_handle(guest_va);
      if (!h)
-@@ -2064,6 +2482,24 @@ static void bridge_KeSetEvent(void)
+@@ -2064,6 +2518,24 @@ static void bridge_KeSetEvent(void)
  }
  
  /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
@@ -3884,7 +3954,7 @@ index 2c61727..a42a599 100644
  static void bridge_KeWaitForSingleObject(void)
  {
      uint32_t object = STACK_ARG(0);
-@@ -2084,11 +2520,19 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2084,11 +2556,19 @@ static void bridge_KeWaitForSingleObject(void)
                  (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
              if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                  BRIDGE_MEM32(object + 4) = 0;
@@ -3904,7 +3974,7 @@ index 2c61727..a42a599 100644
      if (!h)
          h = bridge_resolve_handle(object);
      if (!h)
-@@ -2097,6 +2541,7 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2097,6 +2577,7 @@ static void bridge_KeWaitForSingleObject(void)
      g_eax = (uint32_t)xbox_KeWaitForSingleObject(
          h, wait_reason, wait_mode,
          (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
@@ -3912,7 +3982,7 @@ index 2c61727..a42a599 100644
  }
  
  /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
-@@ -2266,6 +2711,12 @@ static void bridge_MmQueryAddressProtect(void)
+@@ -2266,6 +2747,12 @@ static void bridge_MmQueryAddressProtect(void)
  {
      uint32_t address = STACK_ARG(0);
  
@@ -3925,7 +3995,7 @@ index 2c61727..a42a599 100644
      g_eax = address ? (uint32_t)xbox_MmQueryAddressProtect(XBOX_TO_NATIVE(address))
                      : 0;
  }
-@@ -2417,6 +2868,7 @@ static void bridge_MmSetAddressProtect(void)
+@@ -2417,6 +2904,7 @@ static void bridge_MmSetAddressProtect(void)
      uint32_t prot = STACK_ARG(2);
  
      xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
@@ -3933,7 +4003,7 @@ index 2c61727..a42a599 100644
      g_eax = 0;
  }
  
-@@ -2456,6 +2908,8 @@ static void bridge_AvSetDisplayMode(void)
+@@ -2456,6 +2944,8 @@ static void bridge_AvSetDisplayMode(void)
           * correctly a few megabytes away. */
          if (fb_va && fb_va < XBOX_CONTIG_SIZE)
              fb_va = XBOX_CONTIG_BASE + fb_va;
@@ -3942,7 +4012,7 @@ index 2c61727..a42a599 100644
  
          xbox_FramebufferWindowSet(fb_va, pitch);
          xbox_FramebufferWindowStart();
-@@ -2589,7 +3043,20 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+@@ -2589,7 +3079,20 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
          g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
          g_esp -= 4; BRIDGE_MEM32(g_esp) = dpc_va;
          g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
@@ -3964,7 +4034,7 @@ index 2c61727..a42a599 100644
          callback_regs_restore(&saved, 0);
      }
      return 1;
-@@ -2609,6 +3076,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+@@ -2609,6 +3112,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
   * The lock is the one-CPU gate the device models deliver ISRs under (one
   * for all interrupts, not the interrupt object's own).
   */
@@ -3974,7 +4044,7 @@ index 2c61727..a42a599 100644
  static void bridge_KeSynchronizeExecution(void)
  {
      uint32_t routine = STACK_ARG(1);
-@@ -2643,7 +3113,10 @@ static void bridge_KeSynchronizeExecution(void)
+@@ -2643,7 +3149,10 @@ static void bridge_KeSynchronizeExecution(void)
      xbox_DispatchGateEnter();
      {
          int took = xbox_GuestCpuEnterCallback();
@@ -3986,7 +4056,7 @@ index 2c61727..a42a599 100644
          xbox_GuestCpuLeaveCallback(took);
      }
      xbox_DispatchGateLeave();
-@@ -2710,6 +3183,24 @@ static void dpc_lock(void)
+@@ -2710,6 +3219,24 @@ static void dpc_lock(void)
      EnterCriticalSection(&g_dpc_lock);
  }
  
@@ -4011,7 +4081,7 @@ index 2c61727..a42a599 100644
  int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
  {
      LONG tail, next;
-@@ -2740,6 +3231,7 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
+@@ -2740,6 +3267,7 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
       * a DPC that no guest thread picks up at a raise would wait it out. */
      if (xbox_DpcOnRaise())
          xbox_HostTimerWake();
@@ -4019,7 +4089,7 @@ index 2c61727..a42a599 100644
      return 1;
  }
  
-@@ -2823,19 +3315,34 @@ static int kernel_call_isr(uint32_t vector)
+@@ -2823,19 +3351,34 @@ static int kernel_call_isr(uint32_t vector)
   * bit 24 to say the PCRTC block is the source. Without those the handler looks,
   * finds nothing, and correctly declines.
   *
@@ -4058,7 +4128,7 @@ index 2c61727..a42a599 100644
  
  /* Milliseconds on the performance counter, for the vblank schedule, the
   * kernel timers and the vblank ack wait. GetTickCount64 is not good enough
-@@ -3078,12 +3585,17 @@ static int kernel_vblank_mode(void)
+@@ -3078,12 +3621,17 @@ static int kernel_vblank_mode(void)
  /* The one vblank count. The tick increments it directly, the 60 Hz
   * schedule through kernel_vblank_count; only one of the two ever runs. */
  static volatile LONG g_vblank_total;
@@ -4076,7 +4146,7 @@ index 2c61727..a42a599 100644
  /* Count one vblank, and once per 600 print a line that
   * should read ~10000 ms. Also the shortest and longest gap between two, by
   * the performance counter rather than the clock the schedule runs on. */
-@@ -3096,6 +3608,11 @@ static void kernel_vblank_count(long long now)
+@@ -3096,6 +3644,11 @@ static void kernel_vblank_count(long long now)
      LARGE_INTEGER q;
  
      InterlockedIncrement(&g_vblank_total);
@@ -4088,7 +4158,7 @@ index 2c61727..a42a599 100644
      if (!qf.QuadPart)
          QueryPerformanceFrequency(&qf);
      QueryPerformanceCounter(&q);
-@@ -3343,40 +3860,352 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
+@@ -3343,40 +3896,357 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
      return 1;
  }
  
@@ -4201,6 +4271,7 @@ index 2c61727..a42a599 100644
 +    return 1;
 +}
 +
++#if defined(_WIN32)
 +/* The game's window, for the monitor to follow: the largest visible
 + * top-level window of this process. */
 +typedef struct { HWND best; LONG area; } VsyncFind;
@@ -4399,6 +4470,10 @@ index 2c61727..a42a599 100644
 +    if (h)
 +        CloseHandle(h);
 +}
++#else
++/* No display vblank to follow here: the 60 Hz clock runs alone. */
++static void vsync_start(void) {}
++#endif
 +
 +/* For the window and its menu: the display's measured rate (0 unknown) and
 + * how many of its refreshes make one guest vblank (0: not locked). */
@@ -4428,7 +4503,7 @@ index 2c61727..a42a599 100644
 +static void kernel_vblank_tick(void)
 +{
 +    if (!vblank_enabled())
-+        return;
+         return;
 +    if (!vblank_tick_due())
 +        return;
 +    InterlockedIncrement(&g_vblank_total);
@@ -4440,14 +4515,14 @@ index 2c61727..a42a599 100644
 +    InterlockedIncrement(&ke3_vbn);                          /* [ke3] */
 +    if (g_nv2a_gpu_event)
 +        SetEvent(g_nv2a_gpu_event);
-+
-+    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR)) {
-+        InterlockedIncrement(&ke3_vb[2]);
-         return;
-+    }
  
 -    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
 -    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
++    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR)) {
++        InterlockedIncrement(&ke3_vb[2]);
++        return;
++    }
++
 +    if (s_irq_w1c) {
 +        s_pcrtc_pending |= NV2A_PCRTC_INTR_VBLANK;
 +        nv2a_intr_publish();
@@ -4463,7 +4538,7 @@ index 2c61727..a42a599 100644
          if (n++ < 3)
              fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
                      claimed < 0 ? "not callable" :
-@@ -3385,53 +4214,461 @@ static void kernel_vblank_tick(void)
+@@ -3385,53 +4255,547 @@ static void kernel_vblank_tick(void)
      }
  }
  
@@ -4617,6 +4692,7 @@ index 2c61727..a42a599 100644
 +    }
 +}
 +
++#if defined(_WIN32)
 +static LONG CALLBACK nv2a_irq_veh(PEXCEPTION_POINTERS ep)
 +{
 +    CONTEXT *c = ep->ContextRecord;
@@ -4704,6 +4780,91 @@ index 2c61727..a42a599 100644
 +    CloseHandle(a.thread);
 +    return a.ok;
 +}
++#elif defined(__linux__)
++/* The same data breakpoints through perf events: with sigtrap set the kernel
++ * raises SIGTRAP on this thread right after the write, si_perf_data naming
++ * the address (Linux 5.13). SA_NODEFER, because the handler's own writes
++ * fire too and a blocked one would end the process; s_irq_self lets them
++ * through, as on Windows. */
++typedef uint64_t DWORD64;
++#ifndef TRAP_PERF
++#define TRAP_PERF 6
++#endif
++static struct sigaction s_irq_prev_trap;
++
++static void nv2a_irq_sigtrap(int sig, siginfo_t *si, void *uc)
++{
++    int saved = errno;
++    uintptr_t a;
++
++    if (si->si_code != TRAP_PERF) {
++        if (s_irq_prev_trap.sa_flags & SA_SIGINFO)
++            s_irq_prev_trap.sa_sigaction(sig, si, uc);
++        else if (s_irq_prev_trap.sa_handler != SIG_DFL && s_irq_prev_trap.sa_handler != SIG_IGN)
++            s_irq_prev_trap.sa_handler(sig);
++        else {
++            signal(sig, SIG_DFL);
++            raise(sig);
++        }
++        return;
++    }
++    /* si_perf_data follows si_addr; older C libraries have no name for it. */
++    a = (uintptr_t)*(const unsigned long *)((const char *)&si->si_addr + sizeof(void *));
++    if (a && a == s_kick_host) {
++        volatile uint32_t *r = (volatile uint32_t *)a;
++        if (*r & 0x00010000u)
++            *r &= ~0x00010000u;
++    } else if (!s_irq_self && GetCurrentThreadId() == g_timer_tid) {
++        nv2a_irq_hit(a);
++    }
++    errno = saved;
++}
++
++static int irq_watch_self(DWORD64 dr1, DWORD64 dr2, DWORD64 dr3)
++{
++    static volatile LONG done;
++    DWORD64 at[3] = { dr1, dr2, dr3 };
++    int fd[3] = { -1, -1, -1 }, i;
++
++    if (InterlockedCompareExchange(&done, 1, 0) == 0) {
++        struct sigaction sa;
++        memset(&sa, 0, sizeof sa);
++        sa.sa_sigaction = nv2a_irq_sigtrap;
++        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
++        sigaction(SIGTRAP, &sa, &s_irq_prev_trap);
++    }
++    for (i = 0; i < 3; i++) {
++        struct perf_event_attr pe;
++        if (!at[i])
++            continue;
++        memset(&pe, 0, sizeof pe);
++        pe.type = PERF_TYPE_BREAKPOINT;
++        pe.size = sizeof pe;
++        pe.bp_type = HW_BREAKPOINT_W;
++        pe.bp_addr = at[i];
++        pe.bp_len = HW_BREAKPOINT_LEN_4;
++        pe.sample_period = 1;
++        pe.exclude_kernel = 1;
++        pe.exclude_hv = 1;
++        pe.sigtrap = 1;
++        pe.remove_on_exec = 1;
++        pe.sig_data = at[i];
++        fd[i] = (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
++        if (fd[i] < 0) {
++            fprintf(stderr, "  [NV2A] perf breakpoint: %s\n", strerror(errno));
++            while (--i >= 0)
++                if (fd[i] >= 0)
++                    close(fd[i]);
++            return 0;
++        }
++    }
++    return 1;                             /* the events live as long as the thread */
++}
++#else
++typedef uint64_t DWORD64;
++static int irq_watch_self(DWORD64 dr1, DWORD64 dr2, DWORD64 dr3)
++{ (void)dr1; (void)dr2; (void)dr3; return 0; }
++#endif
 +
 +/* The PFB flush kick, answered the moment the title asks.
 + *
@@ -4965,7 +5126,7 @@ index 2c61727..a42a599 100644
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
  int xbox_DpcDrainTimer(int *ran)
-@@ -3460,9 +4697,122 @@ int xbox_DpcDrainHere(void)
+@@ -3460,9 +4824,122 @@ int xbox_DpcDrainHere(void)
   * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
   *                       PVOID DeferredContext)
   *
@@ -5090,7 +5251,7 @@ index 2c61727..a42a599 100644
  static void bridge_KeInitializeDpc(void)
  {
      uint32_t dpc_va = STACK_ARG(0);
-@@ -3473,18 +4823,19 @@ static void bridge_KeInitializeDpc(void)
+@@ -3473,18 +4950,19 @@ static void bridge_KeInitializeDpc(void)
       * makes this memset write through NULL inside the bridge. The export
       * returns void, so refusing is doing nothing -- which is what the real
       * kernel does with an object it cannot write. */
@@ -5113,7 +5274,7 @@ index 2c61727..a42a599 100644
      g_eax = 0;
  }
  
-@@ -3848,6 +5199,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3848,6 +5326,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          }
          g_fs_base = tib;
      }
@@ -5121,7 +5282,7 @@ index 2c61727..a42a599 100644
  
      if (!kernel_timer_paced()) {
          /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-@@ -3857,10 +5209,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3857,10 +5336,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
              long long timer_due;
              int ran;
  
@@ -5138,7 +5299,7 @@ index 2c61727..a42a599 100644
              kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
          }
      }
-@@ -3892,6 +5247,22 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
+@@ -3892,6 +5374,22 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
      int i, free_slot = -1;
      uint32_t was_set = 0;
  
@@ -5161,7 +5322,7 @@ index 2c61727..a42a599 100644
      if (!g_timer_started) {
          InitializeCriticalSection(&g_timer_lock);
          g_timer_started = 1;
-@@ -4183,6 +5554,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -4183,6 +5681,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
      return (HANDLE)(uintptr_t)token;
  }
  
@@ -5171,7 +5332,7 @@ index 2c61727..a42a599 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -4665,6 +6039,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
+@@ -4665,6 +6166,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
   * lives in guest stack memory that a title can corrupt: records must climb
   * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
   * chain that breaks any of those is truncated instead of followed.
@@ -5182,7 +5343,7 @@ index 2c61727..a42a599 100644
   */
  #define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
  #define XBOX_EXCEPTION_UNWINDING  0x02u
-@@ -4678,6 +6056,7 @@ static void bridge_RtlUnwind(void)
+@@ -4678,6 +6183,7 @@ static void bridge_RtlUnwind(void)
      uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
      uint32_t prev_reg     = 0;
      uint32_t scratch      = 0;
@@ -5190,7 +5351,7 @@ index 2c61727..a42a599 100644
      int      guard;
  
      /* An unwind with no record of its own still has to tell the handlers it
-@@ -4697,7 +6076,7 @@ static void bridge_RtlUnwind(void)
+@@ -4697,7 +6203,7 @@ static void bridge_RtlUnwind(void)
  
          if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
              break;
@@ -5199,7 +5360,7 @@ index 2c61727..a42a599 100644
              break;                       /* not a stack frame: chain is broken */
          if (prev_reg && reg <= prev_reg)
              break;                       /* not climbing: cycle or corruption */
-@@ -4874,6 +6253,16 @@ static void bridge_NtReadFile(void)
+@@ -4874,6 +6380,16 @@ static void bridge_NtReadFile(void)
                      got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
          fflush(stderr);
      }
@@ -5216,7 +5377,7 @@ index 2c61727..a42a599 100644
      bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
      bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                              iostatus);
-@@ -5110,25 +6499,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -5110,25 +6626,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -5305,7 +5466,7 @@ index 2c61727..a42a599 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -6328,23 +7776,20 @@ static void bridge_IoSetIoCompletion(void)
+@@ -6328,23 +7903,20 @@ static void bridge_IoSetIoCompletion(void)
  
  static void bridge_IoStartNextPacket(void)
  {
@@ -5332,7 +5493,7 @@ index 2c61727..a42a599 100644
      g_eax = 0;
  }
  
-@@ -6504,6 +7949,41 @@ static void bridge_RtlRip(void)
+@@ -6504,6 +8076,41 @@ static void bridge_RtlRip(void)
      g_eax = 0;
  }
  
@@ -5374,7 +5535,7 @@ index 2c61727..a42a599 100644
  /* ── RtlAnsiStringToUnicodeString (ordinal 260, 3 args) ──────────────────
   *
   * NOT a call into xbox_RtlAnsiStringToUnicodeString. That one HeapAllocs on
-@@ -6522,9 +8002,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6522,9 +8129,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5385,7 +5546,7 @@ index 2c61727..a42a599 100644
  
      if (!dst_va || !src_va) {
          g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
-@@ -6532,13 +8011,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6532,13 +8138,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      }
      s_len   = BRIDGE_MEM16(src_va + 0);
      s_buf_va = BRIDGE_MEM32(src_va + 4);
@@ -5400,7 +5561,7 @@ index 2c61727..a42a599 100644
      if (do_alloc) {
          d_buf_va = xbox_HeapAlloc(unicode_bytes, 16);
          if (!d_buf_va) {
-@@ -6548,8 +8026,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6548,8 +8153,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          BRIDGE_MEM16(dst_va + 2) = (uint16_t)unicode_bytes;
          BRIDGE_MEM32(dst_va + 4) = d_buf_va;
      } else {
@@ -5411,7 +5572,7 @@ index 2c61727..a42a599 100644
              return;
          }
          d_buf_va = BRIDGE_MEM32(dst_va + 4);
-@@ -6559,16 +8037,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6559,16 +8164,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          }
      }
  
@@ -5432,7 +5593,7 @@ index 2c61727..a42a599 100644
  }
  
  /* ── RtlUnicodeStringToAnsiString (ordinal 308, 3 args)
-@@ -6578,54 +8050,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
+@@ -6578,54 +8177,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5506,7 +5667,7 @@ index 2c61727..a42a599 100644
  }
  
  /* ── NtDuplicateObject (ordinal 197, 3 args)
-@@ -6740,6 +8207,7 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6740,6 +8334,7 @@ static void bridge_RtlAppendStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5514,7 +5675,7 @@ index 2c61727..a42a599 100644
      if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
-@@ -6747,6 +8215,16 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6747,6 +8342,16 @@ static void bridge_RtlAppendStringToString(void)
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
@@ -5531,7 +5692,7 @@ index 2c61727..a42a599 100644
  /* 262: NTSTATUS RtlAppendUnicodeStringToString(PXBOX_UNICODE_STRING, PXBOX_UNICODE_STRING) */
  static void bridge_RtlAppendUnicodeStringToString(void)
  {
-@@ -6761,10 +8239,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
+@@ -6761,10 +8366,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5544,7 +5705,7 @@ index 2c61727..a42a599 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -6785,12 +8265,15 @@ static void bridge_RtlAppendUnicodeToString(void)
+@@ -6785,12 +8392,15 @@ static void bridge_RtlAppendUnicodeToString(void)
      if ((uint32_t)d_len + add_bytes > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(src_va), add_bytes);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + add_bytes);
@@ -5561,7 +5722,7 @@ index 2c61727..a42a599 100644
  
  /* 270: LONG RtlCompareString(PXBOX_ANSI_STRING, PXBOX_ANSI_STRING, BOOLEAN) */
  static void bridge_RtlCompareString(void)
-@@ -6807,13 +8290,14 @@ static void bridge_RtlCompareString(void)
+@@ -6807,13 +8417,14 @@ static void bridge_RtlCompareString(void)
      l2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5578,7 +5739,7 @@ index 2c61727..a42a599 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6836,13 +8320,14 @@ static void bridge_RtlCompareUnicodeString(void)
+@@ -6836,13 +8447,14 @@ static void bridge_RtlCompareUnicodeString(void)
      b2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5595,7 +5756,7 @@ index 2c61727..a42a599 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6917,6 +8402,7 @@ static void bridge_RtlCopyUnicodeString(void)
+@@ -6917,6 +8529,7 @@ static void bridge_RtlCopyUnicodeString(void)
      if (copy && d_buf && s_buf)
          memcpy(XBOX_TO_NATIVE(d_buf), XBOX_TO_NATIVE(s_buf), copy);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)copy;
@@ -5603,7 +5764,7 @@ index 2c61727..a42a599 100644
      g_eax = 0;
  }
  
-@@ -7045,7 +8531,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7045,7 +8658,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5612,7 +5773,7 @@ index 2c61727..a42a599 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7053,7 +8539,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7053,7 +8666,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towlower((wint_t)sp[i]);
@@ -5622,7 +5783,7 @@ index 2c61727..a42a599 100644
      BRIDGE_MEM16(dst_va + 0) = s_len;
      g_eax = 0;   /* STATUS_SUCCESS */
  }
-@@ -7082,7 +8569,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7082,7 +8696,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5631,7 +5792,7 @@ index 2c61727..a42a599 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7090,105 +8577,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7090,105 +8704,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towupper((wint_t)sp[i]);
@@ -5785,7 +5946,7 @@ index 2c61727..a42a599 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -7230,28 +8687,21 @@ static void bridge_RtlZeroMemory(void)
+@@ -7230,28 +8814,21 @@ static void bridge_RtlZeroMemory(void)
  }
  
  /* ── Rtl MultiByte <-> Unicode (ordinals 299, 300, 310, 311, 315) ──
@@ -5823,7 +5984,7 @@ index 2c61727..a42a599 100644
  }
  
  /* 300: NTSTATUS RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString,
-@@ -7259,97 +8709,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
+@@ -7259,97 +8836,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
  static void bridge_RtlMultiByteToUnicodeSize(void)
  {
      uint32_t bytes_va = STACK_ARG(0);
@@ -5937,7 +6098,7 @@ index 2c61727..a42a599 100644
  static void bridge_RtlCharToInteger(void)
  {
      uint32_t str_va = STACK_ARG(0);
-@@ -7373,9 +8770,11 @@ static void bridge_RtlCharToInteger(void)
+@@ -7373,9 +8897,11 @@ static void bridge_RtlCharToInteger(void)
      else if (*p == '+') p++;
  
      if (base_ == 0) {
@@ -5952,7 +6113,7 @@ index 2c61727..a42a599 100644
      }
  
      for (; *p; p++) {
-@@ -7429,15 +8828,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
+@@ -7429,15 +8955,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
      else if (i < nch && wp[i] == (uint16_t)'+') i++;
  
      if (base_ == 0) {
@@ -5971,7 +6132,7 @@ index 2c61727..a42a599 100644
      }
  
      for (; i < nch; i++) {
-@@ -8539,6 +9933,8 @@ static void bridge_KePulseEvent(void)
+@@ -8539,6 +10060,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5980,7 +6141,7 @@ index 2c61727..a42a599 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8607,6 +10003,14 @@ static void bridge_KeResetEvent(void)
+@@ -8607,6 +10130,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5995,7 +6156,7 @@ index 2c61727..a42a599 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8839,6 +10243,16 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8839,6 +10370,16 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -6012,7 +6173,7 @@ index 2c61727..a42a599 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -9334,6 +10748,7 @@ static void bridge_PsCreateSystemThread(void)
+@@ -9334,6 +10875,7 @@ static void bridge_PsCreateSystemThread(void)
      /* Fake handle until the worker path can write a real one. */
      if (xbox_handle_ptr)
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
@@ -6020,7 +6181,7 @@ index 2c61727..a42a599 100644
  
      if (start_routine) {
          recomp_func_t fn = recomp_lookup(start_routine);
-@@ -9543,8 +10958,8 @@ static void bridge_RtlRaiseStatus(void)
+@@ -9543,8 +11085,8 @@ static void bridge_RtlRaiseStatus(void)
   * read the wrong fixed arguments for the two non-counted variants: RtlSprintf's
   * "count" was the format pointer, and the vararg list started one slot early.
   * This walks the format itself and formats each conversion with the host CRT,
@@ -6031,7 +6192,7 @@ index 2c61727..a42a599 100644
   */
  
  /* Guest cursor over the variadic argument slots. */
-@@ -9557,23 +10972,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
+@@ -9557,23 +11099,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
  
  static uint64_t bridge_va_next64(uint32_t *pos)
  {
@@ -6062,7 +6223,7 @@ index 2c61727..a42a599 100644
  
      while (fmt[i] && used + 1 < cap) {
          if (fmt[i] != '%') {
-@@ -9590,14 +11002,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9590,14 +11129,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
          {
              char flags[8];
              int  nflags = 0;
@@ -6078,7 +6239,7 @@ index 2c61727..a42a599 100644
  
              while (fmt[i] && strchr("-+ 0#", fmt[i]) && nflags < 7)
                  flags[nflags++] = fmt[i++];
-@@ -9665,11 +11075,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9665,11 +11202,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      long long v = (long long)bridge_va_next64(&pos);
                      *cp++ = 'd'; *cp = 0;
@@ -6092,7 +6253,7 @@ index 2c61727..a42a599 100644
                  }
                  break;
              }
-@@ -9677,11 +11087,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9677,11 +11214,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = 'u'; *cp = 0;
@@ -6106,7 +6267,7 @@ index 2c61727..a42a599 100644
                  }
                  break;
              }
-@@ -9689,18 +11099,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9689,18 +11226,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = spec; *cp = 0;
@@ -6128,7 +6289,7 @@ index 2c61727..a42a599 100644
                  break;
              }
              case 's': {
-@@ -9708,107 +11118,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9708,107 +11245,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  const char *gs = sva ? (const char *)XBOX_TO_NATIVE(sva)
                                       : "(null)";
                  *cp++ = 's'; *cp = 0;
@@ -6288,7 +6449,7 @@ index 2c61727..a42a599 100644
  }
  
  /* ═══════════════════════════════════════════════════════════════════════════
-@@ -9905,9 +11306,9 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
+@@ -9905,9 +11433,9 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
      case  73: return 12;  /* IoInitializeIrp (3) */
      case  74: return  8;  /* IoInvalidDeviceRequest (2) */
      case  79: return 20;  /* IoSetIoCompletion (5) */
@@ -6301,7 +6462,7 @@ index 2c61727..a42a599 100644
      case  84: return 32;  /* IoSynchronousDeviceIoControlRequest (8) */
      case  85: return 20;  /* IoSynchronousFsdRequest (5) */
      case  86: return  0;  /* IofCallDriver (fastcall: args in ecx/edx) */
-@@ -11175,6 +12576,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11175,6 +12703,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -6453,7 +6614,7 @@ index 2c61727..a42a599 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11188,6 +12734,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11188,6 +12861,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -6462,7 +6623,7 @@ index 2c61727..a42a599 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11321,3 +12869,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11321,3 +12996,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -6986,7 +7147,7 @@ index 61f352c..c58f2b7 100644
  
  VOID __stdcall xbox_MmPersistContiguousMemory(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN Persist)
 diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
-index b23dcb9..554b9ca 100644
+index b23dcb9..922b6dd 100644
 --- a/src/kernel/kernel_path.c
 +++ b/src/kernel/kernel_path.c
 @@ -1,3 +1,4 @@
@@ -6994,9 +7155,9 @@ index b23dcb9..554b9ca 100644
  /*
   * kernel_path.c - Xbox device-path translation
   *
-@@ -579,6 +580,81 @@ static void xbox_remember_host_path(const wchar_t *p)
- 
- 
+@@ -375,6 +376,82 @@ int xbox_path_tree(const char *xbox_path)
+     return XBOX_TREE_UNKNOWN;
+ }
  
 +/* Files the title should find missing: a game's intro movies while the
 + * player skips them ("Skip intro movies", [game] skip_intros), plus any
@@ -7073,10 +7234,11 @@ index b23dcb9..554b9ca 100644
 +    return name_in(getenv("RECOMP_SKIP_FILES"), base, blen);
 +}
 +
- BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
- {
-     const char*  remainder = NULL;
-@@ -623,6 +699,8 @@ translate:
++
+ #if defined(_WIN32)
+ /* ======================================================================== */
+ 
+@@ -623,6 +700,8 @@ translate:
      if (g_xbox_path_hook)
          g_xbox_path_hook(xbox_path);
      fprintf(stderr, "  [PATH] %s\n", xbox_path);
@@ -7085,7 +7247,7 @@ index b23dcb9..554b9ca 100644
      fflush(stderr);
      {
          WCHAR remainder_wide[MAX_PATH];
-@@ -657,6 +735,12 @@ translate:
+@@ -657,6 +736,12 @@ translate:
          }
  
          XBOX_TRACE(XBOX_LOG_PATH, "%s -> %S", xbox_path, host_path_buf);
@@ -7098,6 +7260,18 @@ index b23dcb9..554b9ca 100644
          xbox_remember_host_path(host_path_buf);
          return TRUE;
      }
+@@ -963,6 +1048,11 @@ translate:
+                 host_path_buf[--n] = '\0';
+         }
+         fold_case(host_path_buf, strlen(base_dir));
++        if (path_skipped(xbox_path)) {
++            /* A name no file has, so the open fails as not found. */
++            strncat(host_path_buf, ".skipped", buf_size - strlen(host_path_buf) - 1);
++            fprintf(stderr, "  [PATH] skipped %s\n", xbox_path);
++        }
+ 
+         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
+         /* As the Win32 backend does: the bridge reads back the host path
 diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
 index 79a2715..d930f5f 100644
 --- a/src/kernel/kernel_rtl.c
@@ -7296,7 +7470,7 @@ index 0000000..d0b2adc
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..0ea5370
+index 0000000..115bdf5
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
 @@ -0,0 +1,4566 @@
@@ -7326,7 +7500,7 @@ index 0000000..0ea5370
 +#include <thread>
 +#include "texscale/nv2a_texscale.h"
 +#include "texscale/nv2a_texmip.h"
-+#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
++#if defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 +#include <emmintrin.h>
 +
 +/* The largest render scale: an NV2A surface is at most 2048 pixels on a side
@@ -7845,7 +8019,7 @@ index 0000000..0ea5370
 +    for (const D3D_SHADER_MACRO *m = macros; m && m->Name; m++) { mix(m->Name, std::strlen(m->Name)); mix(m->Definition, std::strlen(m->Definition)); }
 +    mix(entry, std::strlen(entry)); mix(target, std::strlen(target)); mix(&flags, sizeof flags);
 +    char file[32];
-+    std::snprintf(file, sizeof file, "\\%016llx.cso", (unsigned long long)hash);
++    std::snprintf(file, sizeof file, "/%016llx.cso", (unsigned long long)hash);
 +    std::string path = directory + file;
 +    if (enabled) {
 +        if (FILE *f = std::fopen(path.c_str(), "rb")) {
@@ -8284,7 +8458,7 @@ index 0000000..0ea5370
 +static void rotate_depth_row(const uint8_t *source, uint8_t *destination, uint32_t columns)
 +{
 +    uint32_t column = 0;
-+#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
++#if defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 +    for (; columns - column >= 4; column += 4) {
 +        __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i *>(source + (size_t)column * 4));
 +        if constexpr (ToGuest) value = _mm_or_si128(_mm_slli_epi32(value, 8), _mm_srli_epi32(value, 24));
@@ -10795,7 +10969,7 @@ index 0000000..0ea5370
 +            path[length] = 0;
 +            std::string folder = std::string(path) + "ui_candidates";
 +            CreateDirectoryA(folder.c_str(), nullptr);
-+            FILE *f = image.empty() ? nullptr : std::fopen((folder + "\\" + key + ".bmp").c_str(), "wb");
++            FILE *f = image.empty() ? nullptr : std::fopen((folder + "/" + key + ".bmp").c_str(), "wb");
 +            if (f) {
 +                uint32_t w = binding.width, h = binding.height, bytes = w * h * 4;
 +                uint8_t header[54] = {'B', 'M'};
@@ -12410,20 +12584,28 @@ index 0000000..e27083f
 +#endif
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..5c24312 100644
+index fa82d87..7cec35a 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
-@@ -45,6 +45,9 @@
+@@ -37,6 +37,7 @@
+ #if !defined(_WIN32)
+ #include <pthread.h>              /* the raster worker pool */
+ #include <unistd.h>               /* sysconf(_SC_NPROCESSORS_ONLN) */
++#include "platform/xbox_winnt.h"
+ #endif
+ /* The swizzle decoder the D3D8 layer already uses -- one implementation of
+  * Morton order, not a second one that can disagree with it. */
+@@ -44,6 +45,9 @@
+ #include "nv2a_vsh_interp.h"
  #include "nv2a_combiner.h"
  #include "nv2a_backend.h"
- #if defined(_WIN32)
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +#include "nv2a_gpu.h"       /* D3D11 back end, RECOMP_PB_BACKEND=d3d11 */
 +#endif
-+#if defined(_WIN32)
+ #if defined(_WIN32)
  #include <windows.h>
  #define NV_TLS __declspec(thread)
- #else
-@@ -56,6 +59,7 @@ extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
+@@ -56,6 +60,7 @@ extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
  extern void xbox_FramebufferWindowSetAA(uint32_t sy);
  extern uint32_t xbox_Nv2aFenceWordVa(void);
  extern int nv2a_pb_dma_walk(void);   /* nv2a_pb_scan.c: RECOMP_PB_WALK=dma */
@@ -12431,7 +12613,7 @@ index fa82d87..5c24312 100644
  extern void xbox_FramebufferWindowStart(void);
  extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
  
-@@ -121,6 +125,12 @@ static uint32_t dma_resolve(uint32_t offset)
+@@ -121,6 +126,12 @@ static uint32_t dma_resolve(uint32_t offset)
  {
      extern uint32_t xbox_ContiguousAllocatedBytes(void);
  
@@ -12444,7 +12626,7 @@ index fa82d87..5c24312 100644
      /* Did this runtime hand the offset out as contiguous memory? Then the
       * bytes live in the window, and that is not a guess: the arena is a bump
       * allocator from XBOX_CONTIG_BASE, so everything below its high-water
-@@ -372,6 +382,8 @@ static struct {
+@@ -372,6 +383,8 @@ static struct {
   * material colours, cull and clip state handed to a back end) is read from
   * here. */
  static uint32_t s_reg[0x2000 / 4];
@@ -12453,7 +12635,7 @@ index fa82d87..5c24312 100644
  static float reg_f(uint32_t method)
  {
      float f;
-@@ -454,6 +466,47 @@ static void note_texture_use(void)
+@@ -454,6 +467,47 @@ static void note_texture_use(void)
  
      if (!s_gpu.texs[0].valid)
          return;
@@ -12501,7 +12683,7 @@ index fa82d87..5c24312 100644
      for (i = 0; i < s_tex_use_count; i++) {
          if (s_tex_use[i].offset == s_gpu.texs[0].offset
           && s_tex_use[i].color  == s_gpu.texs[0].color) {
-@@ -769,6 +822,14 @@ static void surface_apply_clip(void)
+@@ -769,6 +823,14 @@ static void surface_apply_clip(void)
      s_gpu.aa_sx = (float)sx;
      s_gpu.aa_sy = (float)sy;
  
@@ -12516,7 +12698,7 @@ index fa82d87..5c24312 100644
      s_gpu.clip_x = (s_gpu.clip_raw_h & 0xFFFF) * sx;
      s_gpu.clip_w = ((s_gpu.clip_raw_h >> 16) & 0xFFFF) * sx;
      s_gpu.clip_y = (s_gpu.clip_raw_v & 0xFFFF) * sy;
-@@ -871,6 +932,60 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
+@@ -871,6 +933,60 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
      return ok;
  }
  
@@ -12577,7 +12759,7 @@ index fa82d87..5c24312 100644
  /* Swizzled colour surfaces (SURFACE_FORMAT type 2, log2 width/height in bits
   * 16-19/24-27): render-to-texture. The pixel at (x, y) lives at the same
   * Morton offset a swizzled texture of that size uses, so the texture sampler
-@@ -900,7 +1015,8 @@ static void clear_surface(uint32_t param)
+@@ -900,7 +1016,8 @@ static void clear_surface(uint32_t param)
  {
      uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
      uint32_t bpp = surface_bpp();
@@ -12587,7 +12769,7 @@ index fa82d87..5c24312 100644
  
      /* A back end clears colour and/or depth/stencil itself (flags are the
       * CLEAR_SURFACE bits: Z 0x1, stencil 0x2, colour 0xF0). */
-@@ -917,6 +1033,10 @@ static void clear_surface(uint32_t param)
+@@ -917,6 +1034,10 @@ static void clear_surface(uint32_t param)
          s_gpu.clears++;
          return;
      }
@@ -12598,7 +12780,7 @@ index fa82d87..5c24312 100644
      if (!(param & NV097_CLEAR_COLOR_MASK))
          return;                            /* depth/stencil only */
      if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
-@@ -929,9 +1049,10 @@ static void clear_surface(uint32_t param)
+@@ -929,9 +1050,10 @@ static void clear_surface(uint32_t param)
              return;
          s_gpu.color_base = base;
      }
@@ -12610,7 +12792,7 @@ index fa82d87..5c24312 100644
          /* The clear covers CLEAR_RECT, not the surface clip: SSX 3 clears
           * its 128x128 shadow maps whole but draws them through a 124x124
           * clip, and samples them clamped -- the ring the clip leaves must be
-@@ -941,9 +1062,7 @@ static void clear_surface(uint32_t param)
+@@ -941,9 +1063,7 @@ static void clear_surface(uint32_t param)
          uint32_t sh = 1u << ((s_gpu.format >> 24) & 0xF);
          uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
          uint32_t y0 = s_gpu.clip_y, y1 = s_gpu.clip_y + s_gpu.clip_h;
@@ -12621,7 +12803,7 @@ index fa82d87..5c24312 100644
          if ((s_gpu.clear_rect_set & 3) == 3) {
              x0 = s_gpu.clear_rect_h & 0xFFFF; x1 = (s_gpu.clear_rect_h >> 16) + 1;
              y0 = s_gpu.clear_rect_v & 0xFFFF; y1 = (s_gpu.clear_rect_v >> 16) + 1;
-@@ -959,21 +1078,21 @@ static void clear_surface(uint32_t param)
+@@ -959,21 +1079,21 @@ static void clear_surface(uint32_t param)
                      ((uint16_t *)base)[i] = v16;
              }
      } else
@@ -12654,7 +12836,7 @@ index fa82d87..5c24312 100644
                  p[x] = v;
          }
      }
-@@ -1160,6 +1279,79 @@ static uint32_t linear_twin(uint32_t fmt)
+@@ -1160,6 +1280,79 @@ static uint32_t linear_twin(uint32_t fmt)
  static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word);
  
  /* Sample texel (u, v) of stage texture `t`; `face` offsets a cube map. */
@@ -12734,7 +12916,26 @@ index fa82d87..5c24312 100644
  static int sample_tex(const Texture *t, uint32_t face_offset,
                        uint32_t u, uint32_t v, uint32_t *argb)
  {
-@@ -1210,10 +1402,8 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
+@@ -1197,9 +1390,15 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
+          * the executor's time. Keyed on the block's bytes as well as its
+          * address, so a texture rewritten in place (a render target reused,
+          * a streamed mip) never returns stale texels.
+-         * ponytail: single-threaded executor, so a plain static table. */
+-        static NV_TLS struct { uintptr_t key; uint32_t fmt; uint64_t raw[2];
+-                        uint32_t px[16]; } cache[4096];
++         * On the heap, one a thread: 384 KB of thread-local data is
++         * part of every thread, and a library's thread with a smaller
++         * stack than that (SDL's sound one asks for 256 KB) then
++         * cannot start on POSIX. */
++        typedef struct { uintptr_t key; uint32_t fmt; uint64_t raw[2];
++                         uint32_t px[16]; } DxtBlock;
++        static RECOMP_TLS DxtBlock *cache;
++        if (!cache && !(cache = calloc(4096, sizeof *cache)))
++            return 0;
+         uint32_t bb = d3d8_format_dxt_block_bytes(fmt);
+         uint32_t bx = u >> 2, by = v >> 2, bw = (t->width + 3) >> 2;
+         const uint8_t *blk = mem + base + ((size_t)by * bw + bx) * bb;
+@@ -1210,10 +1409,8 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
          if (cache[slot].key != key || cache[slot].fmt != fmt
              || cache[slot].raw[0] != raw[0] || cache[slot].raw[1] != raw[1]) {
              uint32_t i;
@@ -12747,7 +12948,7 @@ index fa82d87..5c24312 100644
              cache[slot].key = key;
              cache[slot].fmt = fmt;
              cache[slot].raw[0] = raw[0];
-@@ -2398,6 +2588,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2398,6 +2595,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  #define NV_ZBUF_H 1024
  static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
  static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
@@ -12755,7 +12956,7 @@ index fa82d87..5c24312 100644
  static int s_zbuf_next;
  
  /* The depth at (x, y) of the depth buffer at `addr` (resolved), and its bits,
-@@ -2468,24 +2659,44 @@ static float *zbuf_current(int create)
+@@ -2468,24 +2666,44 @@ static float *zbuf_current(int create)
  }
  
  static void zbuf_clear(void)
@@ -12810,7 +13011,7 @@ index fa82d87..5c24312 100644
      default:    return 1;
      }
  }
-@@ -2543,6 +2754,23 @@ static uint32_t tex_face_stride(const Texture *t)
+@@ -2543,6 +2761,23 @@ static uint32_t tex_face_stride(const Texture *t)
      return (total + 127u) & ~127u;
  }
  
@@ -12834,7 +13035,7 @@ index fa82d87..5c24312 100644
  /* One texel at normalised (swizzled/DXT) or texel (linear) coordinates, as
   * floats. An unusable stage reads white, so a missing texture multiplies
   * through instead of blacking the pixel out. */
-@@ -2577,6 +2805,34 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
+@@ -2577,6 +2812,34 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
      float gs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
  
      tex_filter_config(&bilinear, &aniso);
@@ -12869,7 +13070,7 @@ index fa82d87..5c24312 100644
      if (tex_size_from_format(t->color)) {
          u *= (float)t->width;
          v *= (float)t->height;
-@@ -2836,6 +3092,7 @@ typedef struct {
+@@ -2836,6 +3099,7 @@ typedef struct {
      float zmax;                      /* largest depth the zeta format holds */
      float *zb;
      int minx, maxx, miny, maxy, use_rc, textured;
@@ -12877,7 +13078,7 @@ index fa82d87..5c24312 100644
      float zoff;                      /* polygon offset; stays in [0, zmax] */
  } XfTri;
  
-@@ -2875,6 +3132,72 @@ static void xf_uv_step(const XfTri *T, float l0, float l1, float l2, int axis,
+@@ -2875,6 +3139,72 @@ static void xf_uv_step(const XfTri *T, float l0, float l1, float l2, int axis,
  }
  
  /* Rows y0, y0+step, ... < maxy of triangle T. */
@@ -12950,7 +13151,7 @@ index fa82d87..5c24312 100644
  static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  {
      const float *a = T->a, *b = T->b, *c = T->c;
-@@ -2895,7 +3218,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -2895,7 +3225,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                  continue;
              /* w1 is opposite a, w2 opposite b, w0 opposite c. */
              l0 = w1 * T->inv_area; l1 = w2 * T->inv_area; l2 = w0 * T->inv_area;
@@ -12959,7 +13160,7 @@ index fa82d87..5c24312 100644
              /* Interpolated in float, a quad drawn exactly at the far plane
               * (z = 0xFFFFFF, as 2D movie backdrops are) rounds to 0x1000000
               * in scattered pixels and then fails LEQUAL against the cleared
-@@ -2929,7 +3252,15 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -2929,7 +3259,15 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                      pw = m0 + m1 + m2;
                      for (k = 0; k < 4; k++)
                          col[k] = (m0 * va->d0[k] + m1 * vb->d0[k] + m2 * vc->d0[k]) / pw;
@@ -12976,7 +13177,7 @@ index fa82d87..5c24312 100644
                          float d1[4], fog[4], t[4][4], out[4], tc[4];
                          int st, j, keep = 1;
                          for (k = 0; k < 4; k++)
-@@ -2945,6 +3276,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -2945,6 +3283,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                              for (j = 0; j < 4; j++)
                                  tc[j] = (l0 * T->stc[0][st][j] + l1 * T->stc[1][st][j]
                                         + l2 * T->stc[2][st][j]) / pw;
@@ -12984,7 +13185,7 @@ index fa82d87..5c24312 100644
                              if (aniso) {
                                  /* The same coordinate one pixel right and one
                                   * down: the difference is the gradient. */
-@@ -3024,6 +3356,31 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+@@ -3024,6 +3363,31 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  #define NV_RASTER_MAX_THREADS 16
  #define NV_RASTER_MT_MIN_PIXELS 8192
  
@@ -13016,7 +13217,7 @@ index fa82d87..5c24312 100644
  /* Worker k owns the rows y with y % n == k, for every triangle of the run,
   * in submission order. Each pixel therefore sees its triangles in the order
   * the title drew them, whichever thread draws it. */
-@@ -3044,24 +3401,24 @@ static int s_raster_last_workers = 1;
+@@ -3044,24 +3408,24 @@ static int s_raster_last_workers = 1;
  int nv2a_raster_last_workers(void) { return s_raster_last_workers; }
  
  #if defined(_WIN32)
@@ -13053,7 +13254,7 @@ index fa82d87..5c24312 100644
      }
      return 0;
  }
-@@ -3079,6 +3436,8 @@ static int raster_pool_size(void)
+@@ -3079,6 +3443,8 @@ static int raster_pool_size(void)
          if (n < 1) n = 1;
          if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
          s_pool.n = n;
@@ -13062,7 +13263,7 @@ index fa82d87..5c24312 100644
          if (n > 1) {
              s_pool.done = CreateEventA(NULL, FALSE, FALSE, NULL);
              for (k = 0; k < n - 1; k++) {
-@@ -3094,9 +3453,14 @@ static int raster_pool_size(void)
+@@ -3094,9 +3460,14 @@ static int raster_pool_size(void)
  static void xf_rows_parallel(const XfTri *T, int ntris, long px,
                               XfCount *total)
  {
@@ -13078,7 +13279,7 @@ index fa82d87..5c24312 100644
          s_raster_last_workers = 1;
          for (k = 0; k < ntris; k++)
              xf_rows(&T[k], T[k].miny, 1, total);
-@@ -3105,12 +3469,16 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
+@@ -3105,12 +3476,16 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
      s_pool.tris = T;
      s_pool.ntris = ntris;
      s_pool.pending = n - 1;
@@ -13098,7 +13299,7 @@ index fa82d87..5c24312 100644
          total->depth_fail += mine.depth_fail;
          total->pixels += mine.pixels;
          total->zpass += mine.zpass;
-@@ -3284,8 +3652,22 @@ static void xf_queue_flush(void)
+@@ -3284,8 +3659,22 @@ static void xf_queue_flush(void)
  
  static void xf_queue_push(const XfTri *T)
  {
@@ -13121,7 +13322,7 @@ index fa82d87..5c24312 100644
      if (!s_xfq && !(s_xfq = (XfQueued *)malloc(XF_QUEUE_MAX * sizeof *s_xfq))) {
          XfCount cnt = {0, 0, 0};
          xf_rows_parallel(T, 1, 0, &cnt);
-@@ -3397,6 +3779,29 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+@@ -3397,6 +3786,29 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
          return;
      }
      s_gpu.xf_drawn++;
@@ -13151,7 +13352,7 @@ index fa82d87..5c24312 100644
      T.inv_area = 1.0f / area;
      /* The edge functions are linear, so a barycentric moves by a constant per
       * pixel step. l0 = w1/area, l1 = w2/area, l2 = w0/area as in xf_rows. */
-@@ -3451,9 +3856,110 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+@@ -3451,9 +3863,110 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
   * check, which is correct, just slower for huge off-screen triangles. */
  #define NV_CLIP_W 1e-3f
  
@@ -13265,7 +13466,7 @@ index fa82d87..5c24312 100644
  
  /* a * s + b * t, each weight computed on its own: with a vertex at 1e26 and
   * t a hair under 1, a + (b - a) * t rounds t to 1 and cancels to 0, which put
-@@ -3470,9 +3976,16 @@ static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
+@@ -3470,9 +3983,16 @@ static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
  
  /* Signed distance of a vertex in (x*w, y*w, z*w, w) to clip plane `pl`:
   * 0 is w = NV_CLIP_W, 1 the near plane. */
@@ -13283,7 +13484,7 @@ index fa82d87..5c24312 100644
  }
  
  /* Sutherland-Hodgman: clip polygon in[0..n) against plane pl into out. */
-@@ -3493,7 +4006,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
+@@ -3493,7 +4013,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
              if (pl == 0)
                  v->pos[3] = NV_CLIP_W;
              else
@@ -13292,7 +13493,7 @@ index fa82d87..5c24312 100644
          }
      }
      return m;
-@@ -3546,10 +4059,257 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
+@@ -3546,10 +4066,257 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
          raster_xf_triangle(&p0[0], &p0[i], &p0[i + 1]);
  }
  
@@ -13550,7 +13751,7 @@ index fa82d87..5c24312 100644
  /* Does this batch run the title's vertex program? RECOMP_NO_VSH turns the
   * interpreter off (the batch then falls to the screen-space heuristics). */
  static int batch_uses_program(void)
-@@ -3603,21 +4363,59 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+@@ -3603,21 +4370,59 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
  static void xf_set_viewport(void)
  {
      const float *of = nv2a_vsh_constant(59);
@@ -13613,7 +13814,7 @@ index fa82d87..5c24312 100644
      xf_set_viewport();
      {
          const VertexAttr *tc = texcoord_attr();
-@@ -3715,6 +4513,93 @@ static void raster_batch_program(void)
+@@ -3715,6 +4520,93 @@ static void raster_batch_program(void)
      }
      if (s_gpu.texs[0].valid)
          note_texture_use();
@@ -13707,7 +13908,7 @@ index fa82d87..5c24312 100644
  
      switch (s_gpu.prim) {
      case NV_PRIM_TRIANGLES:
-@@ -3746,6 +4631,26 @@ static void raster_batch_program(void)
+@@ -3746,6 +4638,26 @@ static void raster_batch_program(void)
              raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
          }
          break;
@@ -13734,7 +13935,7 @@ index fa82d87..5c24312 100644
      default:
          break;
      }
-@@ -3755,21 +4660,1404 @@ static void raster_batch_program(void)
+@@ -3755,21 +4667,1408 @@ static void raster_batch_program(void)
          backend_flush(!s_xf_no_tex);
  }
  
@@ -13800,7 +14001,7 @@ index fa82d87..5c24312 100644
 + * colour stream, no lighting, no texgen, texture matrices only under
 + * RECOMP_FF_TEXMAT) so the two paths can be compared frame for frame.
 + * RECOMP_POFS applies polygon offset on both paths alike. */
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +enum { GPU_PROGRAM, GPU_FIXED, GPU_SCREEN, GPU_KINDS };
 +
 +static int s_gpu_on = -1;
@@ -13819,7 +14020,11 @@ index fa82d87..5c24312 100644
 +             * current one back; off unless asked for, so a flip shows (and
 +             * RECOMP_FB_DUMP_FLIPS dumps) the frame that just ended. */
 +            if (!getenv("RECOMP_ASYNC_FLIP"))
++#if defined(_WIN32)
 +                _putenv("RECOMP_ASYNC_FLIP=0");
++#else
++                setenv("RECOMP_ASYNC_FLIP", "0", 1);
++#endif
 +            s_gpu_on = nv2a_gpu_available() && nv2a_gpu_compile();
 +            fprintf(stderr, "[GPU-D3D11] back end %s\n", s_gpu_on
 +                    ? "on: batches draw on the GPU; the CPU rasteriser takes the ones it refuses"
@@ -14946,7 +15151,7 @@ index fa82d87..5c24312 100644
 + * Every two seconds of wall time: FLIP_INCREMENT_WRITEs, FLIP_STALLs,
 + * present-on-clear frames, vblanks raised and rdtsc reads, each as a rate. */
 +
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +static void time_probe(void)
 +{
 +    static int on = -1;
@@ -15037,7 +15242,7 @@ index fa82d87..5c24312 100644
 +    if (s_gpu.idx_count < (s_gpu.prim == NV_PRIM_POINTS ? 1u :    /* [gx2] */
 +                           prim_is_line(s_gpu.prim) ? 2u : 3u))   /* [gx1] */
 +        return;
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +    if (gpu_backend_on()) {
 +        int kind = gpu_batch_kind();
 +        if (kind >= 0 && gpu_raster_batch(kind)) {
@@ -15150,7 +15355,7 @@ index fa82d87..5c24312 100644
      }
  
      /* Count why, once per batch: the texture stage cannot change inside one. */
-@@ -3787,6 +6075,7 @@ static void raster_batch(void)
+@@ -3787,6 +6086,7 @@ static void raster_batch(void)
          }
      }
  
@@ -15158,7 +15363,7 @@ index fa82d87..5c24312 100644
      switch (s_gpu.prim) {
      case NV_PRIM_TRIANGLES:
          for (i = 0; i + 2 < s_gpu.idx_count; i += 3)
-@@ -3831,8 +6120,24 @@ static void raster_batch(void)
+@@ -3831,8 +6131,24 @@ static void raster_batch(void)
                             vertex_color(s_gpu.idx[i]));
          }
          break;
@@ -15184,7 +15389,7 @@ index fa82d87..5c24312 100644
      }
      if (backend_draws())
          backend_flush(textured);
-@@ -3880,16 +6185,31 @@ static void frame_trace_flip(void)
+@@ -3880,16 +6196,31 @@ static void frame_trace_flip(void)
              s_ftrace = 0;
          return;
      }
@@ -15216,7 +15421,7 @@ index fa82d87..5c24312 100644
          s_ftrace = 2;
          fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
      }
-@@ -3914,7 +6234,11 @@ static void draw_primitive(void)
+@@ -3914,7 +6245,11 @@ static void draw_primitive(void)
      if (!s_gpu.prim || !s_gpu.idx_count)
          return;
      s_gpu.draws++;
@@ -15229,7 +15434,7 @@ index fa82d87..5c24312 100644
          fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
      s_gpu.verts += s_gpu.idx_count;
  
-@@ -4085,9 +6409,8 @@ static void draw_primitive(void)
+@@ -4085,9 +6420,8 @@ static void draw_primitive(void)
   * The title's own attribute table is saved and put back: these offsets and
   * strides are ours, and it has not stopped using its.
   *
@@ -15241,7 +15446,7 @@ index fa82d87..5c24312 100644
   */
  static void draw_inline_array(void)
  {
-@@ -4097,17 +6420,10 @@ static void draw_inline_array(void)
+@@ -4097,17 +6431,10 @@ static void draw_inline_array(void)
      memcpy(saved, s_gpu.attr, sizeof saved);
  
      for (a = 0; a < NV_VERTEX_ATTRS; a++) {
@@ -15260,7 +15465,7 @@ index fa82d87..5c24312 100644
      }
      vsize = off;
      if (!vsize)
-@@ -4296,6 +6612,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+@@ -4296,6 +6623,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
      }
      return 0;
  }
@@ -15326,7 +15531,7 @@ index fa82d87..5c24312 100644
  /* The texture stage registers, all four stages. Stage i's registers are
   * 0x1B00 + 0x40*i onwards; only stage 0 used to be decoded, which was
   * enough for menus drawn one texture at a time and not for a 3D frame that
-@@ -4352,6 +6727,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4352,6 +6738,8 @@ static void tex_stage_method(uint32_t method, uint32_t param)
          break;
      }
      tex_update_valid(t);
@@ -15335,7 +15540,7 @@ index fa82d87..5c24312 100644
      if (stage == 0)
          record_tex_reg(method, param);
  }
-@@ -4563,6 +6940,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4563,6 +6951,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -15351,13 +15556,13 @@ index fa82d87..5c24312 100644
      if (s_ftrace == 2) {
          /* RECOMP_FRAME_TRACE_METHODS: every method of the traced frame,
           * less the bulk (vertex data, program and constant uploads). */
-@@ -4619,6 +7005,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4619,6 +7016,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          *r = param;
          return;
      }
 +    if ((method & 0x1FFCu) == 0x0100 && param) {   /* NO_OPERATION + data: a callback */
 +        note_swap_callback(param);
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +        gpu_software_method(subch, method, param);         /* [si1] */
 +#endif
 +        s_tp.nop++;                                        /* [tp1] */
@@ -15369,7 +15574,7 @@ index fa82d87..5c24312 100644
      if (subch != 0) {                      /* 3D class lives on subchannel 0 */
          note_unhandled(method, param);
          return;
-@@ -4635,6 +7032,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4635,6 +7043,27 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case NV097_SET_SURFACE_FORMAT:
          s_gpu.format = param;
          surface_apply_clip();
@@ -15397,7 +15602,7 @@ index fa82d87..5c24312 100644
          break;
      case 0x1D98:                       /* SET_CLEAR_RECT_HORIZONTAL */
          s_gpu.clear_rect_h = param;
-@@ -4703,9 +7121,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4703,9 +7132,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
          uint32_t at = dma_resolve(param & 0x00FFFFFFu);
          uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
@@ -15423,13 +15628,13 @@ index fa82d87..5c24312 100644
          memcpy(mem + at, &stamp, 8);
          memcpy(mem + at + 8, &s_gpu.zpass_count, 4);
          memset(mem + at + 12, 0, 4);
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +        tp2_note(TP2_REPORT);                              /* [tp2] */
 +#endif
          break;
      }
      case NV097_SET_BLEND_COLOR:
-@@ -4722,7 +7162,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4722,7 +7173,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                      param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                      s_gpu.clear_color, 10);
@@ -15473,7 +15678,7 @@ index fa82d87..5c24312 100644
          if (param & 0x01)                         /* Z */
              zbuf_clear();
          break;
-@@ -4737,6 +7213,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4737,6 +7224,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              /* Three ways a batch can have arrived, and only one is in use at
               * a time: vertices completed by SET_VERTEX4F, a payload written
               * with INLINE_ARRAY, or indices into the title's own arrays. */
@@ -15481,7 +15686,7 @@ index fa82d87..5c24312 100644
              if (s_gpu.imm_count)
                  draw_immediate();
              else if (s_gpu.inline_count)
-@@ -4778,6 +7255,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4778,6 +7266,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
      case NV097_ARRAY_ELEMENT16:
          /* Two 16-bit indices per parameter word. */
@@ -15493,7 +15698,7 @@ index fa82d87..5c24312 100644
          if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
-@@ -4829,6 +7311,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4829,6 +7322,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                           ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                           : s_gpu.flip_write + 1;
          s_gpu.flips++;
@@ -15501,7 +15706,7 @@ index fa82d87..5c24312 100644
          frame_trace_flip();
          return;
  
-@@ -4842,13 +7325,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4842,13 +7336,30 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint32_t stall_vbl;
          (void)flip_clock(stall_ns, &clock_ok);
          stall_vbl = s_walk_vbl;
@@ -15512,7 +15717,7 @@ index fa82d87..5c24312 100644
 +        gx_watch_flip();                                   /* [gx11] */
 +        s_tp.stall++;                                      /* [tp1] */
 +        time_probe();
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +        /* The stall is where the hardware holds the GPU until the flip, at
 +         * the vblank the swap's presentation interval names: D3D's own flip
 +         * when its interrupt handler took the swap, else our own clock.
@@ -15535,7 +15740,7 @@ index fa82d87..5c24312 100644
          /* And this is a completed swap, which is what a title's own swap
           * counter counts -- see xbox_Nv2aFrameCounterFlip. */
          xbox_Nv2aFrameCounterFlip();
-@@ -4875,6 +7375,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4875,6 +7386,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              uint32_t pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch
                                                  : s_gpu.pitch;
              if (done) {
@@ -15544,17 +15749,17 @@ index fa82d87..5c24312 100644
                  xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                  xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
                  xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-@@ -4904,6 +7406,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4904,6 +7417,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.drawn_stale = 1;
          if (s_backend && s_backend->flip)
              s_backend->flip();
-+#ifdef _WIN32
++#if defined(_WIN32) || defined(XBOXRECOMP_HAVE_VULKAN)
 +        tp2_note(TP2_PRESENTED);                           /* [tp2] */
 +#endif
  
          if (exec_verbose()) {
              static unsigned n;
-@@ -5001,6 +7506,54 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -5001,6 +7517,54 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * them -- so they are constants that happen to arrive by method.
           * Dropped, every vertex program put its whole batch at the origin:
           * no 3D anywhere, and a black car on the garage screen. */
@@ -15609,7 +15814,7 @@ index fa82d87..5c24312 100644
          if (method >= 0x0A20 && method < 0x0A30) {
              nv2a_vsh_constant_component(59, (method - 0x0A20) / 4, param);
              break;
-@@ -5236,6 +7789,7 @@ void nv2a_pb_exec_report(void)
+@@ -5236,6 +7800,7 @@ void nv2a_pb_exec_report(void)
          last_flips = s_gpu.flips;
          last_ms = now;
      }
@@ -17374,10 +17579,10 @@ index 0000000..30ddbb6
 +#include "../nv2a_gpu_d3d11.cpp"
 diff --git a/src/kernel/vk/nv2a_gpu_dispatch.cpp b/src/kernel/vk/nv2a_gpu_dispatch.cpp
 new file mode 100644
-index 0000000..5fd3e06
+index 0000000..4e42e08
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_gpu_dispatch.cpp
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,80 @@
 +/*
 + * nv2a_gpu_dispatch.cpp - picks the NV2A GPU back end.
 + *
@@ -17410,9 +17615,12 @@ index 0000000..5fd3e06
 +extern "C" int prefix##execute_state(const uint32_t[136][4], const uint32_t[136], uint32_t, \
 +                                     const float[16][4], float[192][4]); \
 +extern "C" void prefix##present_counts(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
++#if defined(_WIN32)
 +NV2A_DECLARE(nv2a_dx_)
++#endif
 +NV2A_DECLARE(nv2a_vk_)
 +
++#if defined(_WIN32)
 +/* 0 = not chosen yet, 1 = Direct3D 11, 2 = Vulkan. */
 +static volatile long chosen;
 +
@@ -17430,6 +17638,10 @@ index 0000000..5fd3e06
 +}
 +
 +#define PICK(name, ...) (use_vulkan() ? nv2a_vk_##name(__VA_ARGS__) : nv2a_dx_##name(__VA_ARGS__))
++#else
++/* No Direct3D here: Vulkan or the CPU rasteriser (nv2a_gpu_available() = 0). */
++#define PICK(name, ...) nv2a_vk_##name(__VA_ARGS__)
++#endif
 +
 +extern "C" int nv2a_gpu_available(void) { return PICK(available); }
 +extern "C" int nv2a_gpu_compile(void) { return PICK(compile); }
@@ -17548,10 +17760,10 @@ index 0000000..96cff86
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..84b8e3d
+index 0000000..568b76d
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2860 @@
+@@ -0,0 +1,2931 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -17583,7 +17795,9 @@ index 0000000..84b8e3d
 + */
 +#include "nv2a_vk_d3d11.h"
 +#include "vk_dyn.h"
++#if defined(_WIN32)
 +#include <vulkan/vulkan_win32.h>
++#endif
 +
 +#ifndef ENABLE_HLSL
 +#define ENABLE_HLSL 1 /* glslang's HLSL front end; the SDK's libraries are built with it */
@@ -17615,6 +17829,10 @@ index 0000000..84b8e3d
 +extern "C" int  nv2a_vk_share_create(const uint8_t luid[8], int luid_valid, uint32_t width, uint32_t height,
 +                                     void **handle, void **texture);
 +extern "C" void nv2a_vk_share_release(void *texture);
++#if !defined(_WIN32)
++/* No Direct3D to share with: the frame is an image of this device's own. */
++extern "C" void nv2a_vk_share_release(void *) {}
++#endif
 +
 +namespace vkimpl {
 +
@@ -17863,7 +18081,7 @@ index 0000000..84b8e3d
 +    path[length] = 0;
 +    std::snprintf(s_cache_path, sizeof s_cache_path, "%sshadercache", path);
 +    CreateDirectoryA(s_cache_path, nullptr);
-+    std::snprintf(s_cache_path, sizeof s_cache_path, "%sshadercache\\vulkan.pipelines", path);
++    std::snprintf(s_cache_path, sizeof s_cache_path, "%sshadercache/vulkan.pipelines", path);
 +}
 +
 +/* The saved data, when its header is this device's; empty otherwise. */
@@ -17949,10 +18167,19 @@ index 0000000..84b8e3d
 +}
 +
 +static void pipelines_frame();
++#if !defined(_WIN32)
++static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
++#include "nv2a_vk_present.inl"
++#endif
++
 +static void submit(bool keyed = false, uint64_t release_key = 1)
 +{
 +    if (keyed) { pipeline_cache_save(false); pipelines_frame(); }
 +    end_pass();
++#if !defined(_WIN32)
++    VkdImpl *frame = keyed ? s_window_frame : nullptr;
++    if (frame) { shot_record(frame); swap_record(frame); }
++#endif
 +    check(vkEndCommandBuffer(G.cmd), "vkEndCommandBuffer");
 +    uint64_t serial = recording();
 +    VkTimelineSemaphoreSubmitInfo timeline = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
@@ -17962,6 +18189,17 @@ index 0000000..84b8e3d
 +    info.signalSemaphoreCount = 1; info.pSignalSemaphores = &G.timeline;
 +    info.pNext = &timeline;
 +    VkResult result = VK_SUCCESS;
++#if !defined(_WIN32)
++    (void)release_key;
++    if (frame) {
++        result = swap_submit(info, timeline, serial);
++        G.keyed_frames++;
++        G.keyed = VK_NULL_HANDLE; s_window_frame = nullptr;
++        if (result == VK_SUCCESS) shot_write(frame, serial);
++    } else {
++        result = vkQueueSubmit(G.queue, 1, &info, VK_NULL_HANDLE);
++    }
++#else
 +    if (keyed && G.keyed) {
 +        /* An acquire that times out fails the whole vkQueueSubmit, and trying
 +         * the same batch again submits its command buffer and timeline value
@@ -18001,6 +18239,7 @@ index 0000000..84b8e3d
 +    } else {
 +        result = vkQueueSubmit(G.queue, 1, &info, VK_NULL_HANDLE);
 +    }
++#endif
 +    check(result, "vkQueueSubmit");
 +    G.busy.emplace_back(serial, G.cmd);
 +    G.submitted = serial;
@@ -18311,11 +18550,13 @@ index 0000000..84b8e3d
 +    if (is_depth(format)) info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 +    else if (!image->compressed && !volume && !cube) info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 +    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE; info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++#if defined(_WIN32)
 +    VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
 +    if (shared) {
 +        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
 +        info.pNext = &external;
 +    }
++#endif
 +    if (vkCreateImage(G.device, &info, nullptr, &image->image) != VK_SUCCESS) { delete image; return nullptr; }
 +    VkMemoryRequirements req;
 +    vkGetImageMemoryRequirements(G.device, image->image, &req);
@@ -18323,6 +18564,7 @@ index 0000000..84b8e3d
 +    alloc.allocationSize = req.size;
 +    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
 +    if (alloc.memoryTypeIndex == UINT32_MAX) alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, 0);
++#if defined(_WIN32)
 +    VkImportMemoryWin32HandleInfoKHR import = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
 +    VkMemoryDedicatedAllocateInfo dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
 +    if (shared) {
@@ -18332,6 +18574,7 @@ index 0000000..84b8e3d
 +        import.pNext = &dedicated;
 +        alloc.pNext = &import;
 +    }
++#endif
 +    if (!shared && alloc.memoryTypeIndex != UINT32_MAX && tex_blocks_on()) {
 +        VkImageMemoryRequirementsInfo2 ask = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
 +        ask.image = image->image;
@@ -18440,7 +18683,20 @@ index 0000000..84b8e3d
 +    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
 +    const char *validation = std::getenv("RECOMP_VK_VALIDATION");
 +    if (validation && *validation == '1') { ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = layers; }
++#if !defined(_WIN32)
++    const char *window_extensions[16];
++    unsigned window_extension_count = 16;
++    bool window = xbox_HostWindowVkExtensions(window_extensions, &window_extension_count) != 0;
++    if (window) { ici.enabledExtensionCount = window_extension_count; ici.ppEnabledExtensionNames = window_extensions; }
++#endif
 +    if (vkCreateInstance(&ici, nullptr, &G.instance) != VK_SUCCESS) { VKD_LOG("vkCreateInstance failed\n"); return false; }
++#if !defined(_WIN32)
++    if (window) {
++        uint64_t surface = 0;
++        if (xbox_HostWindowVkSurface(G.instance, &surface)) W.surface = (VkSurfaceKHR)surface;
++        else VKD_LOG("the window gave no Vulkan surface: running without a picture\n");
++    }
++#endif
 +
 +    uint32_t count = 0;
 +    vkEnumeratePhysicalDevices(G.instance, &count, nullptr);
@@ -18486,11 +18742,17 @@ index 0000000..84b8e3d
 +    std::vector<VkExtensionProperties> extensions(extension_count);
 +    vkEnumerateDeviceExtensionProperties(G.physical, nullptr, &extension_count, extensions.data());
 +    std::vector<const char *> enable;
-+    for (const char *needed : {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-+                               VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME}) {
++    for (const char *needed : {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
++#if defined(_WIN32)
++                               VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME,
++#endif
++                               }) {
 +        if (!has_extension(extensions, needed)) { VKD_LOG("device lacks %s\n", needed); return false; }
 +        enable.push_back(needed);
 +    }
++#if !defined(_WIN32)
++    if (swap_supported(extensions)) enable.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
++#endif
 +    VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
 +    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 +    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -19127,7 +19389,7 @@ index 0000000..84b8e3d
 +    while (length && path[length - 1] != '\\' && path[length - 1] != '/') length--;
 +    path[length] = 0;
 +    std::snprintf(shipped, size, "%svulkan.pipelist", path);
-+    if (s_cache_path[0]) std::snprintf(own, size, "%sshadercache\\vulkan.pipelist", path);
++    if (s_cache_path[0]) std::snprintf(own, size, "%sshadercache/vulkan.pipelist", path);
 +}
 +
 +static size_t list_load(const char *path, bool own)
@@ -19456,6 +19718,16 @@ index 0000000..84b8e3d
 +    uint32_t mips = mip_count(desc->MipLevels, desc->Width, desc->Height);
 +    bool cube = (desc->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) != 0;
 +    VkdImpl *image;
++#if !defined(_WIN32)
++    if (desc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
++        image = make_image(format, desc->Width, desc->Height, 1, 1, 1, false, false);
++        if (!image) { texture->Release(); return E_OUTOFMEMORY; }
++        image->share_texture = image;      /* only "this is the window's frame"; never followed */
++        image->share_handle = image;
++        texture->impl = image;
++        return hand_out(texture, out);
++    }
++#else
 +    if (desc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
 +        void *handle = nullptr, *share = nullptr;
 +        if (!nv2a_vk_share_create(G.luid, G.luid_valid, desc->Width, desc->Height, &handle, &share)) {
@@ -19507,6 +19779,7 @@ index 0000000..84b8e3d
 +        VKD_LOG("shared %ux%u frame for the window imported\n", desc->Width, desc->Height);
 +        return hand_out(texture, out);
 +    }
++#endif
 +    image = make_image(format, desc->Width, desc->Height, 1, mips, cube ? 6 : std::max(desc->ArraySize, 1u), cube, false);
 +    if (!image) { texture->Release(); return E_OUTOFMEMORY; }
 +    image->x8 = desc->Format == DXGI_FORMAT_B8G8R8X8_UNORM;
@@ -20229,13 +20502,23 @@ index 0000000..84b8e3d
 +    /* The real acquisition is the next submission's (see submit): send what
 +     * came before on its own, so only the frame's copy waits for the window. */
 +    if (G.cmd_used) submit();
++#if defined(_WIN32)
 +    G.keyed = texture->impl->memory;
++#else
++    s_window_frame = texture->impl;
++    /* Its memory may be a shared block's: any non-null handle says "armed". */
++    G.keyed = (VkDeviceMemory)(uintptr_t)texture->impl;
++#endif
 +    return S_OK;
 +}
 +
 +HRESULT IDXGIKeyedMutex::ReleaseSync(UINT64 key)
 +{
++#if defined(_WIN32)
 +    if (G.keyed != texture->impl->memory) return E_FAIL;
++#else
++    if (s_window_frame != texture->impl) return E_FAIL;
++#endif
 +    submit(true, key);
 +    if (!(G.keyed_frames % 3600) || G.keyed_fallbacks == 1)
 +        VKD_LOG("shared frame: %llu frames, %llu drawn while the window held it\n",
@@ -20770,6 +21053,270 @@ index 0000000..173b023
 +} /* namespace vkimpl */
 +
 +#endif /* NV2A_VK_D3D11_H */
+diff --git a/src/kernel/vk/nv2a_vk_present.inl b/src/kernel/vk/nv2a_vk_present.inl
+new file mode 100644
+index 0000000..383a449
+--- /dev/null
++++ b/src/kernel/vk/nv2a_vk_present.inl
+@@ -0,0 +1,258 @@
++/*
++ * nv2a_vk_present.inl - the finished frame on the screen without Direct3D.
++ * Included by nv2a_vk_d3d11.cpp, on hosts other than Windows.
++ *
++ * On Windows the frame is a Direct3D 11 texture another device shows
++ * (nv2a_vk_share.cpp). Here it is an ordinary image of this device, and the
++ * submit that finishes it (IDXGIKeyedMutex::ReleaseSync) also copies it to a
++ * swapchain and presents. The window belongs to fb_present_sdl.c, which hands
++ * over a surface; without a window the frame is drawn and not shown.
++ *
++ * RECOMP_VK_SHOT_EVERY=<n> writes every nth frame to RECOMP_VK_SHOT_DIR (or
++ * the working directory) as vkshot_<n>.ppm, with or without a window.
++ */
++extern "C" int  xbox_HostWindowVkExtensions(const char **names, unsigned *count);
++extern "C" int  xbox_HostWindowVkSurface(void *instance, uint64_t *surface);
++extern "C" void xbox_HostWindowDrawable(int *width, int *height);
++
++struct Swap {
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    VkSwapchainKHR chain = VK_NULL_HANDLE;
++    std::vector<VkImage> images;
++    std::vector<VkSemaphore> done;              /* one an image: presenting waits on it */
++    /* One acquire semaphore a submission, reused once that submission ended. */
++    std::vector<std::pair<uint64_t, VkSemaphore>> acquired;
++    VkExtent2D extent = {};
++    VkSemaphore wait = VK_NULL_HANDLE;          /* the frame being recorded */
++    uint32_t index = 0;
++    bool armed = false, dead = false, stale = false;
++};
++static Swap W;
++static VkdImpl *s_window_frame;                 /* set by AcquireSync, taken by the submit */
++
++static bool swap_supported(const std::vector<VkExtensionProperties> &extensions)
++{
++    if (!W.surface) return false;
++    VkBool32 ok = VK_FALSE;
++    vkGetPhysicalDeviceSurfaceSupportKHR(G.physical, G.family, W.surface, &ok);
++    for (const auto &e : extensions)
++        if (ok && !std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) return true;
++    VKD_LOG("this device cannot show the window: running without a picture\n");
++    W.dead = true;
++    return false;
++}
++
++static void swap_drop()
++{
++    vkDeviceWaitIdle(G.device);
++    for (VkSemaphore s : W.done) vkDestroySemaphore(G.device, s, nullptr);
++    W.done.clear(); W.images.clear();
++    if (W.chain) vkDestroySwapchainKHR(G.device, W.chain, nullptr);
++    W.chain = VK_NULL_HANDLE;
++}
++
++static bool swap_ready()
++{
++    if (W.dead || !W.surface) return false;
++    int width = 0, height = 0;
++    xbox_HostWindowDrawable(&width, &height);
++    if (width <= 0 || height <= 0) return false;            /* minimised */
++    if (W.chain && !W.stale && W.extent.width == (uint32_t)width && W.extent.height == (uint32_t)height) return true;
++    swap_drop();
++    VkSurfaceCapabilitiesKHR caps;
++    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(G.physical, W.surface, &caps) != VK_SUCCESS) return false;
++    uint32_t n = 0;
++    vkGetPhysicalDeviceSurfaceFormatsKHR(G.physical, W.surface, &n, nullptr);
++    std::vector<VkSurfaceFormatKHR> formats(n);
++    vkGetPhysicalDeviceSurfaceFormatsKHR(G.physical, W.surface, &n, formats.data());
++    if (formats.empty()) return false;
++    VkSurfaceFormatKHR format = formats[0];
++    for (const auto &f : formats)
++        if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { format = f; break; }
++    vkGetPhysicalDeviceSurfacePresentModesKHR(G.physical, W.surface, &n, nullptr);
++    std::vector<VkPresentModeKHR> modes(n);
++    vkGetPhysicalDeviceSurfacePresentModesKHR(G.physical, W.surface, &n, modes.data());
++    /* The guest keeps its own time: showing a frame must not hold it up. */
++    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
++    for (VkPresentModeKHR m : modes) if (m == VK_PRESENT_MODE_MAILBOX_KHR) mode = m;
++    VkSwapchainCreateInfoKHR info = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
++    info.surface = W.surface;
++    info.minImageCount = std::max(caps.minImageCount, 3u);
++    if (caps.maxImageCount) info.minImageCount = std::min(info.minImageCount, caps.maxImageCount);
++    info.imageFormat = format.format; info.imageColorSpace = format.colorSpace;
++    info.imageExtent = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
++        : VkExtent2D{std::clamp((uint32_t)width, caps.minImageExtent.width, caps.maxImageExtent.width),
++                     std::clamp((uint32_t)height, caps.minImageExtent.height, caps.maxImageExtent.height)};
++    if (!info.imageExtent.width || !info.imageExtent.height) return false;
++    info.imageArrayLayers = 1; info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    info.preTransform = caps.currentTransform;
++    info.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
++        ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
++    info.presentMode = mode; info.clipped = VK_TRUE;
++    VkResult result = vkCreateSwapchainKHR(G.device, &info, nullptr, &W.chain);
++    if (result != VK_SUCCESS) {
++        VKD_LOG("swapchain failed (%d): running without a picture\n", (int)result);
++        W.chain = VK_NULL_HANDLE; W.dead = true;
++        return false;
++    }
++    vkGetSwapchainImagesKHR(G.device, W.chain, &n, nullptr);
++    W.images.resize(n);
++    vkGetSwapchainImagesKHR(G.device, W.chain, &n, W.images.data());
++    W.done.resize(n);
++    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++    for (VkSemaphore &s : W.done) vkCreateSemaphore(G.device, &sci, nullptr, &s);
++    /* The size asked of SDL, not the one given: compared at the next frame. */
++    W.extent = {(uint32_t)width, (uint32_t)height};
++    W.stale = false;
++    VKD_LOG("window: %ux%u, %u images, %s\n", info.imageExtent.width, info.imageExtent.height, n,
++            mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "fifo");
++    return true;
++}
++
++static void swap_barrier(VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst)
++{
++    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    b.srcAccessMask = src; b.dstAccessMask = dst; b.oldLayout = from; b.newLayout = to;
++    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.image = image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdPipelineBarrier(G.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
++                         0, nullptr, 0, nullptr, 1, &b);
++}
++
++/* The frame into the next swapchain image, inside the submission that drew it. */
++static void swap_record(VkdImpl *frame)
++{
++    W.armed = false;
++    if (!swap_ready()) return;
++    W.wait = VK_NULL_HANDLE;
++    for (size_t i = 0; i < W.acquired.size(); i++)
++        if (W.acquired[i].first <= G.completed) {
++            W.wait = W.acquired[i].second;
++            W.acquired.erase(W.acquired.begin() + (long)i);
++            break;
++        }
++    if (!W.wait) {
++        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++        if (vkCreateSemaphore(G.device, &sci, nullptr, &W.wait) != VK_SUCCESS) return;
++    }
++    /* A window that is slow to give an image back costs a frame, not a stall. */
++    VkResult result = vkAcquireNextImageKHR(G.device, W.chain, 20000000ull, W.wait, VK_NULL_HANDLE, &W.index);
++    if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
++        W.acquired.emplace_back(0, W.wait);
++        if (result == VK_ERROR_OUT_OF_DATE_KHR) W.stale = true;
++        else if (result == VK_ERROR_SURFACE_LOST_KHR) { VKD_LOG("the window's surface is lost\n"); W.dead = true; }
++        return;
++    }
++    if (result == VK_SUBOPTIMAL_KHR) W.stale = true;
++    VkImage image = W.images[W.index];
++    swap_barrier(frame->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++    swap_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
++    VkClearColorValue black = {{0, 0, 0, 1}};
++    VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdClearColorImage(G.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
++    swap_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++    /* As large as fits, bars around it. */
++    uint32_t w = W.extent.width, h = (uint32_t)((uint64_t)w * frame->height / frame->width);
++    if (h > W.extent.height) { h = W.extent.height; w = (uint32_t)((uint64_t)h * frame->width / frame->height); }
++    int32_t x = (int32_t)(W.extent.width - w) / 2, y = (int32_t)(W.extent.height - h) / 2;
++    VkImageBlit blit = {};
++    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.srcOffsets[1] = {(int32_t)frame->width, (int32_t)frame->height, 1};
++    blit.dstOffsets[0] = {x, y, 0}; blit.dstOffsets[1] = {x + (int32_t)w, y + (int32_t)h, 1};
++    vkCmdBlitImage(G.cmd, frame->image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
++                   VK_FILTER_LINEAR);
++    swap_barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++                 VK_ACCESS_TRANSFER_WRITE_BIT, 0);
++    W.armed = true;
++}
++
++static VkResult swap_submit(VkSubmitInfo &info, VkTimelineSemaphoreSubmitInfo &timeline, uint64_t serial)
++{
++    if (!W.armed) return vkQueueSubmit(G.queue, 1, &info, VK_NULL_HANDLE);
++    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    VkSemaphore signals[2] = {G.timeline, W.done[W.index]};
++    uint64_t signal_values[2] = {serial, 0}, wait_value = 0;
++    info.waitSemaphoreCount = 1; info.pWaitSemaphores = &W.wait; info.pWaitDstStageMask = &stage;
++    info.signalSemaphoreCount = 2; info.pSignalSemaphores = signals;
++    timeline.signalSemaphoreValueCount = 2; timeline.pSignalSemaphoreValues = signal_values;
++    timeline.waitSemaphoreValueCount = 1; timeline.pWaitSemaphoreValues = &wait_value;
++    VkResult result = vkQueueSubmit(G.queue, 1, &info, VK_NULL_HANDLE);
++    W.armed = false;
++    W.acquired.emplace_back(serial, W.wait);
++    if (result != VK_SUCCESS) return result;
++    VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
++    present.waitSemaphoreCount = 1; present.pWaitSemaphores = &W.done[W.index];
++    present.swapchainCount = 1; present.pSwapchains = &W.chain; present.pImageIndices = &W.index;
++    VkResult shown = vkQueuePresentKHR(G.queue, &present);
++    if (shown == VK_ERROR_OUT_OF_DATE_KHR || shown == VK_SUBOPTIMAL_KHR) W.stale = true;
++    else if (shown != VK_SUCCESS) { VKD_LOG("vkQueuePresentKHR failed: %d\n", (int)shown); W.dead = true; }
++    return result;
++}
++
++/* ---- frames to files, for checking the picture without a screen ---------------- */
++static VkBuffer s_shot_buffer;
++static VkDeviceMemory s_shot_memory;
++static uint8_t *s_shot_mapped;
++static VkDeviceSize s_shot_size;
++static bool s_shot_armed;
++
++static void shot_record(VkdImpl *frame)
++{
++    static const char *every_text = std::getenv("RECOMP_VK_SHOT_EVERY");
++    static const uint64_t every = every_text ? std::strtoull(every_text, nullptr, 10) : 0;
++    s_shot_armed = false;
++    if (!every || (G.keyed_frames + 1) % every) return;
++    VkDeviceSize need = (VkDeviceSize)frame->width * frame->height * 4;
++    if (s_shot_size < need) {
++        if (s_shot_buffer) {
++            vkDeviceWaitIdle(G.device);
++            vkDestroyBuffer(G.device, s_shot_buffer, nullptr); vkFreeMemory(G.device, s_shot_memory, nullptr);
++        }
++        VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        info.size = need; info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        s_shot_size = 0;
++        if (vkCreateBuffer(G.device, &info, nullptr, &s_shot_buffer) != VK_SUCCESS) { s_shot_buffer = VK_NULL_HANDLE; return; }
++        VkMemoryRequirements req;
++        vkGetBufferMemoryRequirements(G.device, s_shot_buffer, &req);
++        VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++        alloc.allocationSize = req.size;
++        alloc.memoryTypeIndex = memory_type(req.memoryTypeBits,
++                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
++        if (vkAllocateMemory(G.device, &alloc, nullptr, &s_shot_memory) != VK_SUCCESS) return;
++        vkBindBufferMemory(G.device, s_shot_buffer, s_shot_memory, 0);
++        vkMapMemory(G.device, s_shot_memory, 0, VK_WHOLE_SIZE, 0, (void **)&s_shot_mapped);
++        s_shot_size = need;
++    }
++    swap_barrier(frame->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++    VkBufferImageCopy copy = {};
++    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    copy.imageExtent = {frame->width, frame->height, 1};
++    vkCmdCopyImageToBuffer(G.cmd, frame->image, VK_IMAGE_LAYOUT_GENERAL, s_shot_buffer, 1, &copy);
++    s_shot_armed = true;
++}
++
++/* After the submit; waits for the GPU, so only for test runs. */
++static void shot_write(VkdImpl *frame, uint64_t serial)
++{
++    if (!s_shot_armed) return;
++    s_shot_armed = false;
++    VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
++    wait.semaphoreCount = 1; wait.pSemaphores = &G.timeline; wait.pValues = &serial;
++    if (vkWaitSemaphores(G.device, &wait, UINT64_MAX) != VK_SUCCESS) return;
++    const char *dir = std::getenv("RECOMP_VK_SHOT_DIR");
++    char path[1024];
++    std::snprintf(path, sizeof path, "%s/vkshot_%06llu.ppm", dir && *dir ? dir : ".", (unsigned long long)G.keyed_frames);
++    FILE *f = std::fopen(path, "wb");
++    if (!f) return;
++    std::fprintf(f, "P6\n%u %u\n255\n", frame->width, frame->height);
++    std::vector<uint8_t> row(frame->width * 3u);
++    for (uint32_t y = 0; y < frame->height; y++) {
++        const uint8_t *s = s_shot_mapped + (size_t)y * frame->width * 4;
++        for (uint32_t x = 0; x < frame->width; x++) { row[x*3] = s[x*4+2]; row[x*3+1] = s[x*4+1]; row[x*3+2] = s[x*4]; }
++        std::fwrite(row.data(), 1, row.size(), f);
++    }
++    std::fclose(f);
++}
 diff --git a/src/kernel/vk/nv2a_vk_share.cpp b/src/kernel/vk/nv2a_vk_share.cpp
 new file mode 100644
 index 0000000..7a75eff
@@ -20862,6 +21409,167 @@ index 0000000..7a75eff
 +{
 +    if (texture) static_cast<ID3D11Texture2D *>(texture)->Release();
 +}
+diff --git a/src/kernel/vk/posix/d3d11.h b/src/kernel/vk/posix/d3d11.h
+new file mode 100644
+index 0000000..a37e58e
+--- /dev/null
++++ b/src/kernel/vk/posix/d3d11.h
+@@ -0,0 +1 @@
++/* Empty: nv2a_vk_d3d11.h declares what the back end uses of it. */
+diff --git a/src/kernel/vk/posix/d3d11_1.h b/src/kernel/vk/posix/d3d11_1.h
+new file mode 100644
+index 0000000..a37e58e
+--- /dev/null
++++ b/src/kernel/vk/posix/d3d11_1.h
+@@ -0,0 +1 @@
++/* Empty: nv2a_vk_d3d11.h declares what the back end uses of it. */
+diff --git a/src/kernel/vk/posix/d3dcompiler.h b/src/kernel/vk/posix/d3dcompiler.h
+new file mode 100644
+index 0000000..a37e58e
+--- /dev/null
++++ b/src/kernel/vk/posix/d3dcompiler.h
+@@ -0,0 +1 @@
++/* Empty: nv2a_vk_d3d11.h declares what the back end uses of it. */
+diff --git a/src/kernel/vk/posix/ole2.h b/src/kernel/vk/posix/ole2.h
+new file mode 100644
+index 0000000..710c182
+--- /dev/null
++++ b/src/kernel/vk/posix/ole2.h
+@@ -0,0 +1 @@
++#include <unknwn.h>
+diff --git a/src/kernel/vk/posix/unknwn.h b/src/kernel/vk/posix/unknwn.h
+new file mode 100644
+index 0000000..204ddc4
+--- /dev/null
++++ b/src/kernel/vk/posix/unknwn.h
+@@ -0,0 +1,10 @@
++/* unknwn.h (POSIX) - IUnknown; see windows.h beside this file. */
++#ifndef NV2A_VK_POSIX_UNKNWN_H
++#define NV2A_VK_POSIX_UNKNWN_H
++#include <windows.h>
++struct __declspec(uuid("00000000-0000-0000-c000-000000000046")) IUnknown {
++    virtual HRESULT QueryInterface(REFIID riid, void **out) = 0;
++    virtual ULONG AddRef() = 0;
++    virtual ULONG Release() = 0;
++};
++#endif
+diff --git a/src/kernel/vk/posix/windows.h b/src/kernel/vk/posix/windows.h
+new file mode 100644
+index 0000000..e4908d8
+--- /dev/null
++++ b/src/kernel/vk/posix/windows.h
+@@ -0,0 +1,55 @@
++/*
++ * windows.h (POSIX) - what the Vulkan back end's sources use of it.
++ *
++ * On the include path of src/kernel/vk only. The types and most calls are the
++ * platform layer's (platform/xbox_winnt.h, win32_compat.h); this adds the few
++ * COM names. Needs clang with -fms-extensions, for __declspec(uuid) and
++ * __uuidof.
++ */
++#ifndef NV2A_VK_POSIX_WINDOWS_H
++#define NV2A_VK_POSIX_WINDOWS_H
++
++#include "../../../platform/xbox_winnt.h"
++#include <limits.h>
++#include <stdio.h>
++#include <unistd.h>
++
++/* A reference in C++, as the SDK has it; the platform layer's is C's. */
++#define REFIID const GUID &
++
++#ifndef STDMETHODCALLTYPE
++#define STDMETHODCALLTYPE
++#endif
++#ifndef E_POINTER
++#define E_POINTER ((HRESULT)0x80004003L)
++#endif
++#ifndef FAILED
++#define FAILED(hr) (((HRESULT)(hr)) < 0)
++#endif
++#ifndef INT8_MAX
++#include <stdint.h>
++#endif
++typedef uint8_t  UINT8;
++typedef uint64_t UINT64;
++
++static inline bool operator==(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
++static inline bool operator!=(const GUID &a, const GUID &b) { return !(a == b); }
++
++/* The program's own path: only ever asked for with a null module. */
++static inline DWORD xr_module_file_name(void *, char *path, DWORD size)
++{
++    ssize_t n = readlink("/proc/self/exe", path, size);
++    if (n <= 0 || (DWORD)n >= size) return 0;
++    path[n] = 0;
++    return (DWORD)n;
++}
++#undef GetModuleFileNameA
++#define GetModuleFileNameA xr_module_file_name
++
++/* rename() replaces, as MOVEFILE_REPLACE_EXISTING asks. */
++#define MOVEFILE_REPLACE_EXISTING 1
++static inline BOOL xr_move_file(const char *from, const char *to, DWORD) { return rename(from, to) == 0; }
++#undef MoveFileExA
++#define MoveFileExA xr_move_file
++
++#endif
+diff --git a/src/kernel/vk/posix/wrl/client.h b/src/kernel/vk/posix/wrl/client.h
+new file mode 100644
+index 0000000..dd296a9
+--- /dev/null
++++ b/src/kernel/vk/posix/wrl/client.h
+@@ -0,0 +1,50 @@
++/* wrl/client.h (POSIX) - the parts of ComPtr the back end uses. */
++#ifndef NV2A_VK_POSIX_COMPTR_H
++#define NV2A_VK_POSIX_COMPTR_H
++#include <unknwn.h>
++#include <utility>
++#include <cstddef>
++namespace Microsoft { namespace WRL {
++/* What & of a ComPtr gives: a T** that drops the old object when used as
++ * one, and still the ComPtr where As() wants it. */
++template <typename T> class ComPtr;
++template <typename T> class ComPtrRef {
++    ComPtr<T> *p_;
++public:
++    explicit ComPtrRef(ComPtr<T> *p) : p_(p) {}
++    operator T **() const { return p_->ReleaseAndGetAddressOf(); }
++    operator void **() const { return (void **)p_->ReleaseAndGetAddressOf(); }
++    operator ComPtr<T> *() const { return p_; }
++    T *operator*() const { return p_->Get(); }
++    ComPtr<T> *ptr() const { return p_; }
++};
++template <typename T> class ComPtr {
++    T *p_ = nullptr;
++public:
++    ComPtr() {}
++    ComPtr(std::nullptr_t) {}
++    ComPtr(T *p) : p_(p) { if (p_) p_->AddRef(); }
++    ComPtr(const ComPtr &o) : p_(o.p_) { if (p_) p_->AddRef(); }
++    ComPtr(ComPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
++    ~ComPtr() { Reset(); }
++    ComPtr &operator=(ComPtr o) noexcept { std::swap(p_, o.p_); return *this; }
++    void Reset() { if (T *old = p_) { p_ = nullptr; old->Release(); } }
++    T *Get() const { return p_; }
++    T *operator->() const { return p_; }
++    T *Detach() { T *old = p_; p_ = nullptr; return old; }
++    void Attach(T *p) { Reset(); p_ = p; }
++    ComPtrRef<T> operator&() { return ComPtrRef<T>(this); }
++    T **GetAddressOf() { return &p_; }
++    T **ReleaseAndGetAddressOf() { Reset(); return &p_; }
++    explicit operator bool() const { return p_ != nullptr; }
++    template <typename U> HRESULT As(ComPtr<U> *out) const {
++        return p_->QueryInterface(__uuidof(U), (void **)out->ReleaseAndGetAddressOf());
++    }
++    template <typename U> HRESULT As(ComPtrRef<U> out) const { return As(out.ptr()); }
++    friend bool operator==(const ComPtr &a, const ComPtr &b) { return a.p_ == b.p_; }
++    friend bool operator!=(const ComPtr &a, const ComPtr &b) { return a.p_ != b.p_; }
++    friend bool operator==(const ComPtr &a, std::nullptr_t) { return !a.p_; }
++    friend bool operator!=(const ComPtr &a, std::nullptr_t) { return a.p_ != nullptr; }
++};
++} }
++#endif
 diff --git a/src/kernel/vk/vk_dyn.c b/src/kernel/vk/vk_dyn.c
 new file mode 100644
 index 0000000..272bdfe
@@ -21719,7 +22427,7 @@ index 0000000..f60266e
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..cec82a2 100644
+index 36739a1..63988bc 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -21895,7 +22603,17 @@ index 36739a1..cec82a2 100644
      (void)ac97_clear_reset_bits;
  #endif
      return EXCEPTION_CONTINUE_SEARCH;
-@@ -765,10 +805,13 @@ static void ac97_arm_write_trap(void)
+@@ -747,7 +787,8 @@ static void ac97_arm_write_trap(void)
+     return;
+ #endif
+     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+-#if !defined(_WIN32) && defined(__aarch64__)
++#if !defined(_WIN32) && (defined(__aarch64__) \
++        || (defined(__x86_64__) && defined(__linux__)))
+     (void)old;
+     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
+     if (g_ac97_hsize < AC97_TRAP_BYTES)
+@@ -765,10 +806,13 @@ static void ac97_arm_write_trap(void)
  #endif
      /* First, so it runs before the game target's own crash reporter, which
       * would otherwise print the write as an access violation. */
@@ -21910,7 +22628,7 @@ index 36739a1..cec82a2 100644
          if (g_ac97_veh) {
              RemoveVectoredExceptionHandler(g_ac97_veh);
              g_ac97_veh = NULL;
-@@ -1323,6 +1366,55 @@ static void fence_mirrors_tick(void)
+@@ -1323,6 +1367,55 @@ static void fence_mirrors_tick(void)
      }
  }
  
@@ -21966,7 +22684,7 @@ index 36739a1..cec82a2 100644
  static int s_nv2a_trace = 0;
  /* The per-kick DMA_PUT line, only on an explicit RECOMP_NV2A_TRACE. The
   * executor sets s_nv2a_trace too, and a line plus an fflush per kick is
-@@ -1408,19 +1500,98 @@ static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
+@@ -1408,19 +1501,98 @@ static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
   * and a level load, thousands of kickoffs long, looked frozen. Clearing them
   * from inside the walk answers the kickoff within a few hundred commands,
   * without a thread of its own spinning on a host core. */
@@ -22066,7 +22784,7 @@ index 36739a1..cec82a2 100644
          /* Once the vblank is delivered its two bits belong to the
           * vblank-ack thread (kernel_bridge.c), which clears them on the
           * DPC's ack. Cleared here too, a pass that landed between the
-@@ -1445,9 +1616,9 @@ static void nv2a_ack_busy_bits(int flip_held)
+@@ -1445,9 +1617,9 @@ static void nv2a_ack_busy_bits(int flip_held)
          if (!(v & vbl))
              mask &= ~vbl;
          else {
@@ -22079,7 +22797,7 @@ index 36739a1..cec82a2 100644
                  mask &= ~vbl;
          }
          /* With software-method traps on, PGRAPH_INTR is write-1-to-clear
-@@ -1461,9 +1632,12 @@ static void nv2a_ack_busy_bits(int flip_held)
+@@ -1461,9 +1633,12 @@ static void nv2a_ack_busy_bits(int flip_held)
          }
          /* Interlocked: the vblank-ack thread and the guest change other
           * bits of the same word meanwhile. */
@@ -22093,7 +22811,7 @@ index 36739a1..cec82a2 100644
  }
  
  void xbox_Nv2aAckBusyBits(void)
-@@ -1724,6 +1898,82 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+@@ -1724,6 +1899,82 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
  int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
  #endif
  
@@ -22176,7 +22894,7 @@ index 36739a1..cec82a2 100644
  static DWORD WINAPI nv2a_ack_thread(LPVOID param)
  {
      volatile uint32_t *regs = (volatile uint32_t *)param;
-@@ -1742,6 +1992,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1742,6 +1993,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          extern int nv2a_pb_exec_flip_poll(void);
          int flip_held = nv2a_pb_exec_flip_poll();
          nv2a_ack_busy_bits(flip_held);
@@ -22189,7 +22907,7 @@ index 36739a1..cec82a2 100644
          for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
              volatile uint32_t *r =
                  (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
-@@ -1762,7 +2018,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1762,7 +2019,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           *
           * The advance now happens after the scan, further down, which is
           * also the only ordering that gives the title real back-pressure. */
@@ -22205,7 +22923,7 @@ index 36739a1..cec82a2 100644
          dsp_ack_tick();
          poke_tick();
          counter_mirrors_tick();
-@@ -1790,8 +2053,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1790,8 +2054,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
              static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
              DWORD now_ms = GetTickCount();
              uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
@@ -22218,7 +22936,7 @@ index 36739a1..cec82a2 100644
                  /* Survey the segment the title just submitted, once. */
                  {
                      extern void nv2a_pb_scan(uint32_t);
-@@ -1836,19 +2103,55 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1836,19 +2104,55 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                           * wrap, not a rewind: the scan follows the JUMP the
                           * title left at the wrap. Without one, the ring is
                           * taken to start at the lowest PUT seen. */
@@ -22283,7 +23001,7 @@ index 36739a1..cec82a2 100644
                          }
                      }
                      /* Periodic, because what the title submits at init is not
-@@ -1878,6 +2181,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1878,6 +2182,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      get_written = put;
                  }
                  last_put = put; last_put_ms = now_ms;
@@ -22292,7 +23010,7 @@ index 36739a1..cec82a2 100644
                  /* GET as well as PUT. A title that stops submitting has either
                   * finished or is spinning on the GPU catching up, and only GET
                   * tells those apart -- D3D waits for GET to reach PUT before it
-@@ -1922,9 +2227,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1922,9 +2228,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           * hardware whether or not anyone is asleep. GetTickCount() shares the
           * millisecond unit, so the rate matches. */
          *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
@@ -22306,7 +23024,7 @@ index 36739a1..cec82a2 100644
      }
      return 0;
  }
-@@ -2003,6 +2310,17 @@ extern volatile uint32_t g_icall_trace_idx;
+@@ -2003,6 +2311,17 @@ extern volatile uint32_t g_icall_trace_idx;
  void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                                uint32_t edi0, uint32_t esp0)
  {
@@ -22324,7 +23042,7 @@ index 36739a1..cec82a2 100644
      enum { SLOTS = 32 };
      static uint32_t seen[SLOTS];
      static uint64_t hits[SLOTS];
-@@ -2718,6 +3036,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
+@@ -2718,6 +3037,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
                  WD_NV2A(NV2A_PFIFO_DMA_PUT), WD_NV2A(NV2A_PFIFO_DMA_GET),
                  WD_NV2A(NV2A_PFIFO_REF), WD_NV2A(NV2A_PFIFO_DMA_SUBROUTINE));
  #undef WD_NV2A
@@ -22342,7 +23060,7 @@ index 36739a1..cec82a2 100644
      }
  
      for (i = 0; i < 400 && esp; i++) {
-@@ -3775,6 +4104,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3775,6 +4105,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
      }
  
@@ -22388,7 +23106,7 @@ index 36739a1..cec82a2 100644
      /* Guest address space above the mirrors, for titles that ask for a specific
       * high address. RECOMP_EXT_VMA; a no-op without it. Straight after the
       * mirrors, while a fixed host address is still likely to be free. */
-@@ -3844,6 +4212,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3844,6 +4213,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              ? layout_map_view(g_contig_mapping, tiled_size,
                                (LPVOID)tiled_native)
              : NULL;
@@ -22396,7 +23114,7 @@ index 36739a1..cec82a2 100644
          if (g_tiled_view) {
              /* Prove the alias rather than assert it. Everything the title
               * renders goes through this window and is read back through the
-@@ -3960,6 +4329,11 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -3960,6 +4330,11 @@ void xbox_MemoryLayoutShutdown(void)
       * tiled alias, and every one of those comes back as "failed" while init
       * still returns TRUE because they are best-effort. The result is a layout
       * that looks initialised and has no device apertures at all. */
@@ -22408,7 +23126,7 @@ index 36739a1..cec82a2 100644
      if (g_tiled_view) {
          UnmapViewOfFile(g_tiled_view);
          g_tiled_view = NULL;
-@@ -4145,6 +4519,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
+@@ -4145,6 +4520,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
      return 1;
  }
  
@@ -22451,7 +23169,7 @@ index 36739a1..cec82a2 100644
  /* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
   * front of and behind the piece stays free. Returns 0 when the block has no
   * room for them. Caller holds g_heap_lock. */
-@@ -4442,6 +4852,130 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4442,6 +4853,130 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -22582,7 +23300,7 @@ index 36739a1..cec82a2 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5031,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5032,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -22591,7 +23309,7 @@ index 36739a1..cec82a2 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5059,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5060,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -22607,7 +23325,7 @@ index 36739a1..cec82a2 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4613,13 +5158,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5159,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -22632,7 +23350,7 @@ index 36739a1..cec82a2 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5223,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5224,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -22726,8 +23444,10 @@ index 36739a1..cec82a2 100644
 -            g_heap_blocks[i].named = 1;
 -        ReleaseSRWLockShared(&g_heap_lock);
 -    }
--}
--
++    return g_memory_size < XBOX_RAM_PHYS_MAX ? (uint32_t)g_memory_size
++                                             : XBOX_RAM_PHYS_MAX;
+ }
+ 
 -/* Whether physical byte `pa` is RAM the title named, at byte precision.
 - *
 - * The page map says a heap page was named; a page is 4 KB and is shared.
@@ -22749,10 +23469,8 @@ index 36739a1..cec82a2 100644
 -    named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
 -    ReleaseSRWLockShared(&g_heap_lock);
 -    return named;
-+    return g_memory_size < XBOX_RAM_PHYS_MAX ? (uint32_t)g_memory_size
-+                                             : XBOX_RAM_PHYS_MAX;
- }
- 
+-}
+-
 -/* A heap page's physical number in the first RAM mirror.
 - *
 - * The record above cannot settle one case: a live heap block the title named
@@ -22856,7 +23574,7 @@ index 36739a1..cec82a2 100644
  }
  
  
-@@ -5015,15 +5428,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
+@@ -5015,15 +5429,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
      if (!xbox_va)
          return 0;
      AcquireSRWLockShared(&g_heap_lock);
@@ -22875,7 +23593,7 @@ index 36739a1..cec82a2 100644
      ReleaseSRWLockShared(&g_heap_lock);
      return r;
  }
-@@ -5042,10 +5449,8 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5042,10 +5450,8 @@ void xbox_HeapFree(uint32_t xbox_va)
                  frees, xbox_va, g_heap_block_count);
          fflush(stderr);
      }
@@ -22888,7 +23606,7 @@ index 36739a1..cec82a2 100644
          g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
          if (++matched % 512 == 0) {
              fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
-@@ -5063,7 +5468,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5063,7 +5469,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -22897,7 +23615,7 @@ index 36739a1..cec82a2 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5071,18 +5476,13 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5071,18 +5477,13 @@ void xbox_HeapFree(uint32_t xbox_va)
              if (n < g_heap_block_count && g_heap_blocks[n].free &&
                  g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                  g_heap_blocks[i].size += g_heap_blocks[n].size;
@@ -22973,6 +23691,220 @@ index 60f52db..7b772fd 100644
  void xbox_ProtectMirrorsForDebug(void);
  
  /* Trapped hardware registers (APU, AC'97 bus master, USB OHCI). A title's
+diff --git a/src/platform/mmio_decode_x86_64.h b/src/platform/mmio_decode_x86_64.h
+index 1f9836e..68db797 100644
+--- a/src/platform/mmio_decode_x86_64.h
++++ b/src/platform/mmio_decode_x86_64.h
+@@ -16,7 +16,8 @@
+  *
+  * Covered forms: MOV 88/89 8A/8B, MOV moffs A0-A3, MOVZX 0F B6/B7, MOVSX
+  * 0F BE/BF, MOV r/m,imm C6/C7, MOVD/MOVQ 0F 6E/7E between XMM and r/m, and
+- * MOVUPS/MOVAPS 0F 10/11 (four dword accesses). Anything else returns 0 and
++ * MOVUPS/MOVAPS 0F 10/11 (four dword accesses), the ALU operations in every
++ * memory form (00-3B, 80/81/83), TEST, NOT, NEG, CMOVcc and BT*. Anything else returns 0 and
+  * logs the faulting RIP plus the first eight opcode bytes once per unique
+  * opcode -- stepping an instruction that was not understood corrupts the
+  * guest silently, which is far worse than a fault naming the opcode.
+@@ -203,6 +204,43 @@ static inline uint64_t mmio_x86_imm(const uint8_t *p, int size, int *len)
+                                       | ((uint32_t)p[3] << 24));
+ }
+ 
++/* One ALU operation at an operand width, with the flags it leaves. kind is the
++ * x86 encoding order: ADD OR ADC SBB AND SUB XOR CMP; CMP returns a. */
++static inline uint64_t mmio_x86_alu(mmio_ctx_t *uc, int kind, uint64_t a,
++                                    uint64_t b, int size)
++{
++    uint64_t m = mmio_x86_size_mask(size), top = 1ULL << (size * 8 - 1);
++    uint64_t fl = (uint64_t)uc->uc_mcontext.gregs[REG_EFL], r, cin;
++    int cf = 0, of = 0, af = 0;
++
++    a &= m;
++    b &= m;
++    cin = (kind == 2 || kind == 3) ? (fl & 1) : 0;
++    switch (kind) {
++    case 0: case 2:
++        r = (a + b + cin) & m;
++        cf = r < a || (cin && r == a);
++        of = ((~(a ^ b) & (a ^ r)) & top) != 0;
++        af = ((a ^ b ^ r) & 0x10) != 0;
++        break;
++    case 3: case 5: case 7:
++        r = (a - b - cin) & m;
++        cf = a < b || (cin && a == b);
++        of = (((a ^ b) & (a ^ r)) & top) != 0;
++        af = ((a ^ b ^ r) & 0x10) != 0;
++        break;
++    case 1:  r = a | b; break;
++    case 4:  r = a & b; break;
++    default: r = a ^ b; break;
++    }
++    fl &= ~(uint64_t)0x8D5;                 /* OF SF ZF AF PF CF */
++    fl |= (uint64_t)cf | (of ? 0x800u : 0) | (af ? 0x10u : 0)
++        | (r == 0 ? 0x40u : 0) | ((r & top) ? 0x80u : 0)
++        | (__builtin_parity((unsigned)(r & 0xFF)) ? 0 : 4u);
++    uc->uc_mcontext.gregs[REG_EFL] = (greg_t)fl;
++    return kind == 7 ? a : r;
++}
++
+ /* One-shot diagnostic: one line per unique opcode prefix, not per fault. A
+  * title can take thousands of faults on a form that is not decoded, and a
+  * line per fault both floods the log and hides the other forms. */
+@@ -286,6 +324,32 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
+     op = ip + prefix;
+     size = rex_w ? 8 : (has66 ? 2 : 4);
+ 
++    /* ADD OR ADC SBB AND SUB XOR CMP, memory and register either way round.
++     * An optimised guest read is often folded into the operation. */
++    if (op[0] < 0x40 && (op[0] & 7) < 4) {
++        int kind = op[0] >> 3, to_reg = op[0] & 2;
++        uint64_t r;
++
++        if (!(op[0] & 1))
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        v = rd(dev, off, size);
++        imm = mmio_x86_read_operand_reg(uc, reg, size, has_rex);
++        r = to_reg ? mmio_x86_alu(uc, kind, imm, v, size)
++                   : mmio_x86_alu(uc, kind, v, imm, size);
++        if (kind != 7) {
++            if (to_reg)
++                mmio_x86_write_operand_reg(uc, reg, r, size, has_rex);
++            else
++                wr(dev, off, r, size);
++        }
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++    }
++
+     switch (op[0]) {
+     case 0x88:                                  /* MOV r/m8, r8   (store) */
+     case 0x89: {                                /* MOV r/m, r     (store) */
+@@ -348,7 +412,106 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
+         return 1;
+     }
+ 
++    case 0x84:                                  /* TEST r/m, r */
++    case 0x85:
++        if (op[0] == 0x84)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        mmio_x86_alu(uc, 4, rd(dev, off, size),
++                     mmio_x86_read_operand_reg(uc, reg, size, has_rex), size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++
++    case 0x80:                                  /* group 1 r/m, imm */
++    case 0x81:
++    case 0x83: {
++        uint64_t r;
++
++        if (op[0] == 0x80)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, 0, rex_b, &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        if (op[0] == 0x83) {
++            imm = (uint64_t)(int64_t)(int8_t)op[1 + mlen];
++            ilen = 1;
++        } else {
++            imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
++        }
++        r = mmio_x86_alu(uc, reg, rd(dev, off, size), imm, size);
++        if (reg != 7)
++            wr(dev, off, r, size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
++        return 1;
++    }
++
++    case 0xF6:                                  /* TEST r/m, imm; NOT; NEG */
++    case 0xF7:
++        if (op[0] == 0xF6)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, 0, rex_b, &mod, &reg, &rm, &rip_rel);
++        if (mod == 3 || reg > 3)
++            goto undecoded;
++        ilen = 0;
++        if (reg < 2) {
++            imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
++            mmio_x86_alu(uc, 4, rd(dev, off, size), imm, size);
++        } else if (reg == 2) {
++            wr(dev, off, ~rd(dev, off, size) & mmio_x86_size_mask(size), size);
++        } else {
++            wr(dev, off, mmio_x86_alu(uc, 5, 0, rd(dev, off, size), size), size);
++        }
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
++        return 1;
++
+     case 0x0F:
++        /* CMOVcc r, r/m reads its operand whether or not the move happens. */
++        if ((op[1] & 0xF0) == 0x40) {
++            uint64_t f = (uint64_t)uc->uc_mcontext.gregs[REG_EFL];
++            int cf = f & 1, pf = (f >> 2) & 1, zf = (f >> 6) & 1;
++            int sf = (f >> 7) & 1, of = (f >> 11) & 1, take;
++
++            mlen = mmio_x86_modrm(op + 2, rex_r, rex_b,
++                                  &mod, &reg, &rm, &rip_rel);
++            if (mod == 3)
++                goto undecoded;
++            switch ((op[1] >> 1) & 7) {
++            case 0: take = of; break;
++            case 1: take = cf; break;
++            case 2: take = zf; break;
++            case 3: take = cf || zf; break;
++            case 4: take = sf; break;
++            case 5: take = pf; break;
++            case 6: take = sf != of; break;
++            default: take = zf || sf != of; break;
++            }
++            if (op[1] & 1)
++                take = !take;
++            v = rd(dev, off, size);
++            if (!take)
++                v = mmio_x86_read_operand_reg(uc, reg, size, 1);
++            mmio_x86_write_operand_reg(uc, reg, v, size, 1);
++            MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 2 + mlen);
++            return 1;
++        }
++        if (op[1] == 0xBA) {                    /* BT/BTS/BTR/BTC r/m, imm8 */
++            uint64_t bit;
++
++            mlen = mmio_x86_modrm(op + 2, 0, rex_b, &mod, &reg, &rm, &rip_rel);
++            if (mod == 3 || reg < 4)
++                goto undecoded;
++            bit = 1ULL << (op[2 + mlen] & (size * 8 - 1));
++            v = rd(dev, off, size);
++            uc->uc_mcontext.gregs[REG_EFL] =
++                (uc->uc_mcontext.gregs[REG_EFL] & ~(greg_t)1) | ((v & bit) != 0);
++            if (reg != 4)
++                wr(dev, off, reg == 5 ? v | bit : reg == 6 ? v & ~bit : v ^ bit, size);
++            MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 2 + mlen + 1);
++            return 1;
++        }
+         if (op[1] == 0xB6 || op[1] == 0xB7    /* MOVZX r, r/m8|16 */
+                 || op[1] == 0xBE || op[1] == 0xBF) {  /* MOVSX r, r/m8|16 */
+             int src_size = (op[1] == 0xB6 || op[1] == 0xBE) ? 1 : 2;
+diff --git a/src/platform/win32_compat.h b/src/platform/win32_compat.h
+index 2b7859c..5243296 100644
+--- a/src/platform/win32_compat.h
++++ b/src/platform/win32_compat.h
+@@ -541,6 +541,11 @@ void *_aligned_malloc(SIZE_T size, SIZE_T alignment);
+ void  _aligned_free(void *ptr);
+ 
+ /* ---- Case-insensitive string compare --------------------------------- */
++#if defined(__x86_64__) || defined(__i386__)
++#define YieldProcessor() __builtin_ia32_pause()
++#else
++#define YieldProcessor() __asm__ __volatile__("yield")
++#endif
+ int _stricmp(const char *a, const char *b);
+ int _strnicmp(const char *a, const char *b, SIZE_T n);
+ 
 diff --git a/src/usb/ohci.c b/src/usb/ohci.c
 index 94c6b17..0fd9c3d 100644
 --- a/src/usb/ohci.c
@@ -23496,10 +24428,10 @@ index 18291d7..f447290 100644
   * and whether it has been configured. */
  uint8_t usb_gamepad_address(int pad);
 diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
-index 3fafbe7..b30277e 100644
+index 3fafbe7..aea1fb8 100644
 --- a/src/video/CMakeLists.txt
 +++ b/src/video/CMakeLists.txt
-@@ -1,29 +1,43 @@
+@@ -1,29 +1,42 @@
 -# Shared FMV player: Media Foundation decode onto a D3D8 texture.
 -add_library(xbox_video STATIC
 -    video_player.c
@@ -23535,8 +24467,6 @@ index 3fafbe7..b30277e 100644
 +    video_pump.c
 +    fb_present.c
 +    fb_about.c
-+    update_check.c
-+    fb_ui.c
 +    pvideo_overlay.c
 +)
 +target_include_directories(xbox_video PUBLIC
@@ -23559,6 +24489,7 @@ index 3fafbe7..b30277e 100644
 +    target_link_libraries(xbox_video PUBLIC xbox_d3d8)
 +endif()
 +if(WIN32)
++    target_sources(xbox_video PRIVATE update_check.c fb_ui.c)
 +    # gpu_present.c: the framebuffer window's D3D11 presenter.
 +    # pace_stats.c: how evenly frames reach the screen ([PACE] lines).
 +    target_sources(xbox_video PRIVATE gpu_present.c pace_stats.c fb_shader.c)
@@ -30068,21 +30999,216 @@ index cee70c0..10e47a5 100644
 +
  #endif /* _WIN32: POSIX hosts get the SDL2 window in fb_present_sdl.c */
 diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
-index b9b8c3e..a247af0 100644
+index b9b8c3e..f16729c 100644
 --- a/src/video/fb_present_sdl.c
 +++ b/src/video/fb_present_sdl.c
-@@ -101,6 +101,11 @@ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+@@ -36,6 +36,7 @@
+ #if !defined(_WIN32)
+ 
+ #include <SDL.h>
++#include <SDL_vulkan.h>
+ #include <pthread.h>
+ #include <sched.h>
+ #include <stdint.h>
+@@ -46,6 +47,7 @@
+ #include <time.h>
+ 
+ #include "video_player.h"
++#include "game_options.h"
+ #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+ #include "xinput_xbox.h"
+ 
+@@ -101,6 +103,100 @@ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
  /* The window is opened by xbox_HostWindowMain, on the main thread. */
  void xbox_FramebufferWindowStart(void) {}
  
 +/* ponytail: no launcher in the SDL window yet; the title starts at once. */
 +void xbox_LauncherVersion(const char *version) { (void)version; }
 +void xbox_LauncherRun(const char *version) { (void)version; }
++
++/* ── The Vulkan back end's window (src/kernel/vk/nv2a_vk_present.inl) ──────
++ *
++ * With RECOMP_PB_BACKEND=vulkan the window has no SDL renderer: the back end
++ * takes a surface of it and presents on its own thread. This thread keeps the
++ * events. The size is read here, once an event round, because SDL's window
++ * calls belong to the main thread. */
++static SDL_Window  *s_vk_window;
++static volatile int s_vk_w, s_vk_h, s_vk_live;
++
++int xbox_HostWindowVkExtensions(const char **names, unsigned *count)
++{
++    return s_vk_window && SDL_Vulkan_GetInstanceExtensions(s_vk_window, count, names);
++}
++
++int xbox_HostWindowVkSurface(void *instance, uint64_t *surface)
++{
++    VkSurfaceKHR made = 0;
++    if (!s_vk_window || !SDL_Vulkan_CreateSurface(s_vk_window, (VkInstance)instance, &made)) {
++        fprintf(stderr, "  [FBWIN] no Vulkan surface: %s\n", SDL_GetError());
++        return 0;
++    }
++    *surface = (uint64_t)(uintptr_t)made;
++    return 1;
++}
++
++void xbox_HostWindowDrawable(int *w, int *h) { *w = s_vk_w; *h = s_vk_h; }
++
++/* The size to draw the frame at: the largest 4:3 in the window, or 640x480
++ * times the window scale without one (RECOMP_VK_SHOT_EVERY runs). */
++int xbox_FramebufferWindowFrameSize(uint32_t *w, uint32_t *h)
++{
++    uint32_t ww = (uint32_t)s_vk_w, wh = (uint32_t)s_vk_h;
++    if (!ww || !wh) {
++        const char *e = getenv("RECOMP_WINDOW_SCALE");
++        int n = e ? atoi(e) : 1;
++        if (n < 1 || n > 8) n = 1;
++        *w = FB_W * (uint32_t)n; *h = FB_H * (uint32_t)n;
++        return 1;
++    }
++    if (ww * 3 > wh * 4) { *h = wh; *w = wh * 4 / 3; }
++    else                 { *w = ww; *h = ww * 3 / 4; }
++    return *w && *h;
++}
++
++static int env_int(const char *name, int fallback, int lo, int hi)
++{
++    const char *e = getenv(name);
++    int v = e && *e ? atoi(e) : fallback;
++    return v < lo ? lo : v > hi ? hi : v;
++}
++
++int  xbox_FramebufferWindowWidescreen(void)  { return env_int("RECOMP_WIDESCREEN", 0, 0, 1); }
 +int  xbox_FramebufferWindowGpu(void) { return 0; }
++/* The title's own options (game_options.h): RECOMP_GAMEPLAY_<KEY>, else the
++ * option's own default. */
++static int s_game_val[XBOX_GAME_OPTIONS_MAX];
++
++void xbox_FramebufferSetGameOptions(const XboxGameOption *opts, int count,
++                                    void (*changed)(int opt, int value))
++{
++    int k;
++    (void)changed;
++    for (k = 0; k < count && k < XBOX_GAME_OPTIONS_MAX; k++) {
++        char name[96];
++        size_t i, n;
++        int top = opts[k].names ? opts[k].count - 1 : 1;
++        if (!opts[k].key)
++            continue;
++        n = (size_t)snprintf(name, sizeof name, "RECOMP_GAMEPLAY_%s", opts[k].key);
++        for (i = 0; i < n && i < sizeof name; i++)
++            if (name[i] >= 'a' && name[i] <= 'z')
++                name[i] = (char)(name[i] - 32);
++        s_game_val[k] = env_int(name, opts[k].def, 0, top);
++    }
++}
++
++int xbox_FramebufferGameOption(int opt)
++{
++    return opt >= 0 && opt < XBOX_GAME_OPTIONS_MAX ? s_game_val[opt] : 0;
++}
++
++int xbox_FramebufferWant60(void) { return env_int("RECOMP_FPS60", 0, 0, 1); }
++void xbox_FramebufferWindowSetGpuFrame(void *handle, uint32_t w, uint32_t h) { (void)handle; (void)w; (void)h; }
++void xbox_FramebufferWindowGpuFrameReady(void) { s_vk_live = 1; }
++/* ponytail: no settings menu here yet; the environment decides. */
++int  xbox_FramebufferWindowRenderScale(void) { return env_int("RECOMP_RENDER_SCALE", 1, 1, 8); }
++int  xbox_FramebufferWindowUiScale(void)     { return env_int("RECOMP_UI_UPSCALE", 0, 0, 4); }
++int  xbox_FramebufferWindowAnisotropy(void)  { return env_int("RECOMP_ANISOTROPY", 0, 0, 16); }
++
 +
  /* The back slot is filled: make it the ready one. An unshown ready frame is
   * overwritten (dropped), never waited for. */
  static void publish(uint32_t bpp)
+@@ -272,7 +368,9 @@ static int env_on(const char *name)
+ int xbox_HostWindowMain(int (*guest_main)(void))
+ {
+     SDL_Window *win;
+-    SDL_Renderer *ren;
++    SDL_Renderer *ren = NULL;
++    const char *backend = getenv("RECOMP_PB_BACKEND");
++    int vulkan = backend && !strcmp(backend, "vulkan");
+     SDL_Texture *tex = NULL;
+     uint32_t tex_bpp = 0;
+     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+@@ -303,14 +401,15 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+     Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+     if (env_on("RECOMP_FULLSCREEN"))
+         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
++    if (vulkan)
++        window_flags |= SDL_WINDOW_VULKAN;
+ 
+     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                            (int)FB_W * scale, (int)FB_H * scale,
+                            window_flags);
+-    ren = win ? SDL_CreateRenderer(win, -1,
+-                                   vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
+-              : NULL;
+-    if (!ren) {
++    if (win && !vulkan)
++        ren = SDL_CreateRenderer(win, -1, vsync ? SDL_RENDERER_PRESENTVSYNC : 0);
++    if (!win || (!ren && !vulkan)) {
+         fprintf(stderr, "  [FBWIN] SDL window/renderer failed (%s); running headless\n",
+                 SDL_GetError());
+         if (win)
+@@ -318,8 +417,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+     }
+-    SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
+-    {
++    if (vulkan) {
++        int w, h;
++        SDL_Vulkan_GetDrawableSize(win, &w, &h);
++        s_vk_w = w; s_vk_h = h;
++        s_vk_window = win;
++        fprintf(stderr, "  [FBWIN] Vulkan window open (%dx%d); guest runs on a pthread\n", w, h);
++    } else {
++        SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
+         SDL_RendererInfo ri;
+         if (SDL_GetRendererInfo(ren, &ri) == 0)
+             fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u, SDL %s renderer,"
+@@ -330,7 +435,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+     s_guest_done_event = SDL_RegisterEvents(2);
+     if (s_guest_done_event == (Uint32)-1) {
+         fprintf(stderr, "  [FBWIN] SDL_RegisterEvents failed; running headless\n");
+-        SDL_DestroyRenderer(ren);
++        if (ren) SDL_DestroyRenderer(ren);
+         SDL_DestroyWindow(win);
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+@@ -346,7 +451,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+         fprintf(stderr, "  [FBWIN] cannot start the guest thread; running headless\n");
+         s_running = 0;
+         xbox_InputSetMainPump(0);
+-        SDL_DestroyRenderer(ren);
++        if (ren) SDL_DestroyRenderer(ren);
+         SDL_DestroyWindow(win);
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+@@ -400,6 +505,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+             if (bpp == 2 || bpp == 4)
+                 px = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+         }
++        if (vulkan) {
++            int w, h;
++            SDL_Vulkan_GetDrawableSize(win, &w, &h);
++            s_vk_w = w; s_vk_h = h;
++            px = NULL; dirty = 0;
++        }
+         if (px) {
+             if (!tex || bpp != tex_bpp) {
+                 if (tex)
+@@ -452,7 +563,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+      * start calling SDL_GameControllerUpdate while SDL goes down. */
+     if (tex)
+         SDL_DestroyTexture(tex);
+-    SDL_DestroyRenderer(ren);
++    if (ren) SDL_DestroyRenderer(ren);
++    if (vulkan)
++        exit(quit ? 0 : s_guest_rc);   /* the back end still presents to the window */
+     SDL_DestroyWindow(win);
+     if (!xbox_InputAnyOpen())
+         SDL_Quit();
 diff --git a/src/video/fb_shader.c b/src/video/fb_shader.c
 new file mode 100644
 index 0000000..4ef8df7
