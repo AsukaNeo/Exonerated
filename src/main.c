@@ -336,12 +336,14 @@ static void dr_portable_saves(const char *old_dir)
 }
 #endif
 extern void xbox_LauncherRun(const char *version);
+extern void xbox_LauncherVersion(const char *version);
 extern int xbox_FramebufferWindowGpu(void);
 
 static void dr_launcher(void)
 {
     const char *v = getenv("RECOMP_LAUNCHER");
     int on = !(v && !strcmp(v, "0"));
+    xbox_LauncherVersion(DR_VERSION);    /* the About page, with or without the title card */
     if (!on)
         return;
     xbox_LauncherRun(DR_VERSION);

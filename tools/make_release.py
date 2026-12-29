@@ -95,6 +95,8 @@ def allow_list(exe):
     return {
         "Exonerated.exe": exe,
         "README.txt": None,                     # generated
+        # How RecompLauncher sets the game up; the game itself never reads it.
+        "recomplauncher.json": os.path.join(ROOT, "recomplauncher.json"),
         **runtime_dlls(),
         # The match HUD's textures HUD upscaling redraws: keys only, no images.
         "hud_textures.txt": os.path.join(ROOT, "assets", "hud_textures.txt"),
@@ -154,7 +156,7 @@ def verify(zip_path, names, exe_bytes):
         problems.append("zip contents differ from the allow-list: %s" %
                         sorted(set(rel) ^ set(names)))
     for n in rel:
-        if n.lower().endswith(FORBIDDEN_EXT) and n not in SHADER_HEADERS:
+        if n.lower().endswith(FORBIDDEN_EXT) and n not in SHADER_HEADERS and n != "recomplauncher.json":
             problems.append("forbidden file type in zip: " + n)
     # The exe must not carry the game's own program file. Its header and a
     # few windows from inside it are looked for byte for byte.
