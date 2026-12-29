@@ -19,8 +19,10 @@ no CI can build it. This script:
 Nothing is published: upload the zip yourself (a GitHub release draft).
 """
 import argparse
+import glob
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -67,12 +69,33 @@ def shader_files():
     return files
 
 
+def runtime_dlls():
+    """Published name -> source: Microsoft's Visual C++ runtime, beside the exe.
+
+    The exe imports it and a clean Windows has none, so without these the game
+    does not start there. They can't be linked in: the Vulkan SDK's glslang is
+    built for the DLL runtime. From Build Tools' redistributable folder."""
+    roots = [os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", "")]
+    found = []
+    for r in filter(None, roots):
+        found += glob.glob(os.path.join(r, "Microsoft Visual Studio", "*", "*", "VC", "Redist",
+                                        "MSVC", "*", "x64", "Microsoft.VC*.CRT"))
+    if not found:
+        sys.exit("no Visual C++ redistributable folder found (Build Tools' VC\\Redist)")
+    newest = max(found, key=lambda p: [int(n) for n in
+                                       os.path.basename(os.path.dirname(os.path.dirname(p))).split(".")
+                                       if n.isdigit()])
+    return {n: os.path.join(newest, n)
+            for n in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")}
+
+
 # Published name -> source. Nothing else may be in the zip.
 def allow_list(exe):
     lib = librashader_dir()
     return {
         "Exonerated.exe": exe,
         "README.txt": None,                     # generated
+        **runtime_dlls(),
         # The match HUD's textures HUD upscaling redraws: keys only, no images.
         "hud_textures.txt": os.path.join(ROOT, "assets", "hud_textures.txt"),
         # No vulkan.pipelist: its vertex shaders are translated from the game's own
@@ -119,6 +142,10 @@ def find_game_xbe():
 
 def verify(zip_path, names, exe_bytes):
     problems = []
+    # Every Visual C++ runtime DLL the exe names has to be in the zip.
+    for dll in set(re.findall(rb"(?:msvcp|vcruntime|concrt|vcomp)[0-9a-z_]*\.dll", exe_bytes.lower())):
+        if dll.decode() not in names:
+            problems.append("the exe needs %s, which the zip lacks" % dll.decode())
     with zipfile.ZipFile(zip_path) as z:
         listed = [i.filename for i in z.infolist() if not i.is_dir()]
     root = listed[0].split("/", 1)[0] + "/" if listed else ""

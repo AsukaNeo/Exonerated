@@ -681,10 +681,27 @@ index e54497f..2538f8b 100644
          qemu_cond_signal(&g_state->cond);
          qemu_mutex_unlock(&g_state->lock);
 diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
-index bd36f2a..aa42d0d 100644
+index bd36f2a..b04f4dc 100644
 --- a/src/apu/apu_dsp.c
 +++ b/src/apu/apu_dsp.c
-@@ -273,18 +273,26 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+@@ -24,6 +24,7 @@
+ 
+ #include "apu_state.h"
+ #include "fpconv.h"
++#include "apu_limit.h"
+ 
+ #include <stdlib.h>
+ #include <string.h>
+@@ -249,6 +250,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+ 
+     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
++        static float limit_cut;
++        float mix[2][NUM_SAMPLES_PER_FRAME];
+         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+             /* Bins 2..31 used to be computed and then dropped on the floor.
+              * On hardware the GP and EP mix the submixes down; here they are
+@@ -273,22 +276,36 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
               * Gating the HRTF submix override was tried first and did not fix
               * it, so the defect is the width of this mixdown and nothing else.
               *
@@ -721,6 +738,64 @@ index bd36f2a..aa42d0d 100644
              } else {
                  left = mixbins[0][i];
                  right = mixbins[1][i];
+             }
++            mix[0][i] = left;
++            mix[1][i] = right;
++        }
++        apu_limit(&mix[0][0], 2, NUM_SAMPLES_PER_FRAME, &limit_cut);
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
++            float left = mix[0][i], right = mix[1][i];
+             /* Clamp to [-1, 1] range */
+             if (left > 1.0f) left = 1.0f;
+             if (left < -1.0f) left = -1.0f;
+diff --git a/src/apu/apu_limit.h b/src/apu/apu_limit.h
+new file mode 100644
+index 0000000..faa6b01
+--- /dev/null
++++ b/src/apu/apu_limit.h
+@@ -0,0 +1,42 @@
++/* A limiter for the finished stereo mix [li1]. From MattSG/xboxrecomp 65ade009
++ * (MIT), used there on the mix bins before the DSP; here just before the mix
++ * is cut to 16 bits.
++ *
++ * The mix goes to 24 (or 16) bits, and what is past full scale is cut off there: with a few loud engines around the
++ * listener the sum came to twice full scale, one sample in six was cut, and the mix crackled. All channels are turned
++ * down together just before, by as much as the loudest needs, at once; the level comes back over a fifth of a second.
++ * A mix that fits passes untouched, bit for bit. RECOMP_APU_LIMIT=0 leaves the cutting. */
++#ifndef APU_LIMIT_H
++#define APU_LIMIT_H
++#include <math.h>
++#include <stdlib.h>
++
++#define APU_LIMIT_PEAK    0.97f
++#define APU_LIMIT_ATTACK  8           /* samples to get down in: a step would click */
++#define APU_LIMIT_RELEASE 0.0033f     /* of the way back, each 32-sample frame */
++
++/* samples of each channel, one channel after the other. *cut: how far down it is, 0 at first. */
++static inline void apu_limit(float *x, int channels, int samples, float *cut)
++{
++    static int on = -1;
++    float peak = 0.0f, from = 1.0f - *cut, to;
++    int c, i, len;
++
++    if (on < 0) { const char *e = getenv("RECOMP_APU_LIMIT"); on = !(e && e[0] == '0'); }
++    if (!on) return;
++    for (c = 0; c < channels; c++)
++        for (i = 0; i < samples; i++) {
++            float a = fabsf(x[c * samples + i]);
++            if (a > peak) peak = a;
++        }
++    to = *cut < 1e-4f ? 1.0f : from + *cut * APU_LIMIT_RELEASE;
++    if (peak * to > APU_LIMIT_PEAK) to = APU_LIMIT_PEAK / peak;
++    if (peak <= APU_LIMIT_PEAK && from == 1.0f) return;
++    len = to < from ? APU_LIMIT_ATTACK : samples;
++    for (i = 0; i < samples; i++) {
++        float g = i + 1 < len ? from + (to - from) * (float)(i + 1) / (float)len : to;
++        for (c = 0; c < channels; c++) x[c * samples + i] *= g;
++    }
++    *cut = 1.0f - to;
++}
++#endif
 diff --git a/src/apu/apu_mmio_hook.c b/src/apu/apu_mmio_hook.c
 index aecce6a..a440424 100644
 --- a/src/apu/apu_mmio_hook.c
@@ -7198,10 +7273,10 @@ index 0000000..d0b2adc
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..f34369c
+index 0000000..0ea5370
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4564 @@
+@@ -0,0 +1,4566 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -7820,7 +7895,9 @@ index 0000000..f34369c
 +    case 2: result = "input.attribute" + std::to_string(input); break;
 +    case 3:
 +        if (!relative && constant >= 192) return {};
-+        result = "vertexConstants[" + std::to_string(constant) + (relative ? "+address]" : "]");
++        /* [cr1] as const_row in nv2a_vsh_interp.c */
++        result = relative ? "vertexConstants[clamp(" + std::to_string(constant) + "+address, 0, 191)]"
++                          : "vertexConstants[" + std::to_string(constant) + "]";
 +        break;
 +    default: return {};
 +    }
@@ -15645,7 +15722,7 @@ index a339477..d999336 100644
   * it, without running anything (0: none before end_va or the window's end). */
  static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
 diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
-index 7a90041..3f4290e 100644
+index 7a90041..d78adf3 100644
 --- a/src/kernel/nv2a_vsh_interp.c
 +++ b/src/kernel/nv2a_vsh_interp.c
 @@ -40,9 +40,6 @@ static uint32_t s_load_slot, s_load_word, s_start_slot;
@@ -15719,7 +15796,34 @@ index 7a90041..3f4290e 100644
  void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
  {
      if (index < NV2A_VSH_CONSTANTS && comp < 4)
-@@ -345,197 +346,192 @@ static vec4 run_ilu(uint32_t op, vec4 c)
+@@ -211,6 +212,15 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
+ 
+ typedef struct { float v[4]; } vec4;
+ 
++/* [cr1] The row a relative read lands on. Past the end it is the last one, not
++ * c[0]: a title whose table fills c[] to its end gets one step too far when
++ * ARL rounds up, and one corner of a sprite then flies off for a frame
++ * (MattSG/xboxrecomp 091bacd6, MIT). */
++static int const_row(int ci)
++{
++    return ci < 0 ? 0 : ci < NV2A_VSH_CONSTANTS ? ci : NV2A_VSH_CONSTANTS - 1;
++}
++
+ static vec4 read_src(const uint32_t *ins, int which,
+                      const float in[NV2A_VSH_INPUTS][4],
+                      const vec4 *temp, const vec4 *opos, int a0)
+@@ -239,9 +249,7 @@ static vec4 read_src(const uint32_t *ins, int which,
+         int ci = (int)field(ins, 1, 13, 8);
+         if (field(ins, 3, 1, 1))
+             ci += a0;
+-        if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
+-            ci = 0;
+-        s = s_const[ci];
++        s = s_const[const_row(ci)];
+     }
+     r.v[0] = s[(swz >> 6) & 3];
+     r.v[1] = s[(swz >> 4) & 3];
+@@ -345,197 +353,190 @@ static vec4 run_ilu(uint32_t op, vec4 c)
      return r;
  }
  
@@ -15890,20 +15994,20 @@ index 7a90041..3f4290e 100644
 -    uint8_t to_o, from_ilu, final, reads;     /* reads: bit k = source k */
 -    DecSrc  src[3];
 -} DecIns;
+-
+-#define DEC_NO_DST 0xFF
 +    uint8_t mac, ilu, mac_mask, ilu_mask, tdst, omask, out_ilu, out_o, final;
 +    uint16_t oaddr;
 +    uint8_t inidx;
 +    VshSrc s[3];
 +} VshIns;
  
--#define DEC_NO_DST 0xFF
-+static VshIns s_dec[NV2A_VSH_SLOTS];
- 
 -static DecIns   s_dec[NV2A_VSH_SLOTS];
 -static uint32_t s_dec_count;                /* decoded instructions */
 -static uint32_t s_dec_rev;
 -static int      s_dec_valid;
--
++static VshIns s_dec[NV2A_VSH_SLOTS];
+ 
 -static void dec_src(const uint32_t *ins, int which, DecSrc *d)
 +static void dec_src(const uint32_t *ins, int which, VshSrc *d)
  {
@@ -16032,13 +16136,10 @@ index 7a90041..3f4290e 100644
 +        s = in[inidx];
      else {
 -        int ci = (int)d->c + a0;
-+        int ci = (int)d->ci;
-+        if (d->rel)
-+            ci += a0;
-         if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
-             ci = 0;
-         s = s_const[ci];
-     }
+-        if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
+-            ci = 0;
+-        s = s_const[ci];
+-    }
 -    if (d->ident) {
 -        memcpy(r.v, s, sizeof r.v);
 -    } else {
@@ -16046,13 +16147,17 @@ index 7a90041..3f4290e 100644
 -        r.v[1] = s[d->sw[1]];
 -        r.v[2] = s[d->sw[2]];
 -        r.v[3] = s[d->sw[3]];
--    }
++        int ci = (int)d->ci;
++        if (d->rel)
++            ci += a0;
++        s = s_const[const_row(ci)];
+     }
 +    r.v[0] = s[d->sw[0]]; r.v[1] = s[d->sw[1]];
 +    r.v[2] = s[d->sw[2]]; r.v[3] = s[d->sw[3]];
      if (d->neg) {
          r.v[0] = -r.v[0]; r.v[1] = -r.v[1];
          r.v[2] = -r.v[2]; r.v[3] = -r.v[3];
-@@ -543,169 +539,74 @@ static vec4 dec_read(const DecSrc *d, const float in[NV2A_VSH_INPUTS][4],
+@@ -543,169 +544,74 @@ static vec4 dec_read(const DecSrc *d, const float in[NV2A_VSH_INPUTS][4],
      return r;
  }
  
@@ -21591,7 +21696,7 @@ index 0000000..f60266e
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..a22f26b 100644
+index 36739a1..cec82a2 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -21642,7 +21747,147 @@ index 36739a1..a22f26b 100644
  
      /* Interrupt status registers. These are write-1-to-clear on hardware, so
       * an ISR "clearing" one writes the pending bit back -- against plain RAM
-@@ -1323,6 +1343,55 @@ static void fence_mirrors_tick(void)
+@@ -574,12 +594,14 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+  * register itself reads 0. The bit has to be clear at the moment of the read,
+  * which means the write must never deposit it.
+  *
+- * So the page is PAGE_READONLY: reads run at full speed and see plain memory,
+- * writes fault. The fault handler makes the page writable, single-steps the
+- * faulting instruction, then masks RR out of the three control bytes and
+- * re-protects. No instruction decoding, which matters because the write forms
+- * a compiler emits here are not worth enumerating -- and being wrong about
+- * one would corrupt a register rather than fail visibly.
++ * So the page is closed to the title and every access to it is decoded
++ * (platform/mmio_decode.h, as for the APU and OHCI) against a private copy,
++ * under a lock, with RR masked out of each store before anyone can read it.
++ *
++ * [ac1] It used to be read-only, and opened to every thread while one stepped
++ * over its store. A reset another thread wrote in that window was not trapped,
++ * so its one read saw RR still set: a start that stayed black, a match that
++ * froze. Never opening the page is NxtDayDattebayo/xboxrecomp's fix (MIT).
+  *
+  * Only RR. Bit 0 is RPBM, run/pause bus master, which software owns.
+  */
+@@ -589,8 +611,8 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+ 
+ static void *g_ac97_page = NULL;      /* host address of the trapped page */
+ static void *g_ac97_veh  = NULL;
+-static RECOMP_TLS int s_ac97_stepping = 0;
+ 
++#if !defined(_WIN32)
+ static void ac97_clear_reset_bits(void)
+ {
+     /* Every bus-master channel, not the three a PC AC'97 has.
+@@ -610,48 +632,66 @@ static void ac97_clear_reset_bits(void)
+             *r = (uint8_t)(*r & ~AC97_RR);
+     }
+ }
++#endif
+ 
+-static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
+-{
+ #if defined(_WIN32)
+-    DWORD code = ep->ExceptionRecord->ExceptionCode;
+-    DWORD old;
++#include "../platform/mmio_decode.h"
+ 
+-    if (!g_ac97_page)
+-        return EXCEPTION_CONTINUE_SEARCH;
++static uint8_t s_ac97_model[AC97_TRAP_BYTES];
++static SRWLOCK s_ac97_lock = SRWLOCK_INIT;
+ 
+-    /* Second half: the faulting write has now executed. Apply what the
+-     * controller would have done and close the page again. Thread-local,
+-     * because another thread must not mistake its own single-step for this
+-     * one -- and re-protecting from the wrong thread would strand this one
+-     * mid-step. */
+-    if (code == EXCEPTION_SINGLE_STEP && s_ac97_stepping) {
+-        s_ac97_stepping = 0;
+-        ac97_clear_reset_bits();
+-        VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READONLY, &old);
+-        ep->ContextRecord->EFlags &= ~0x100u;   /* clear TF */
+-        return EXCEPTION_CONTINUE_EXECUTION;
+-    }
++static uint64_t ac97_model_rd(void *dev, uint32_t off, int size)
++{
++    uint64_t v = 0;
++    (void)dev;
++    if (size > 8) size = 8;
++    if (off + (uint32_t)size <= AC97_TRAP_BYTES)
++        memcpy(&v, s_ac97_model + off, (size_t)size);
++    return v;
++}
+ 
+-    if (code == EXCEPTION_ACCESS_VIOLATION
+-            && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
++static void ac97_model_wr(void *dev, uint32_t off, uint64_t v, int size)
++{
++    uint32_t o;
++    (void)dev;
++    if (size > 8) size = 8;
++    if (off + (uint32_t)size > AC97_TRAP_BYTES)
++        return;
++    memcpy(s_ac97_model + off, &v, (size_t)size);
++    for (o = 0x10B; o < 0x180; o += 0x10)      /* every channel: see below */
++        s_ac97_model[o] &= (uint8_t)~AC97_RR;
++}
++#endif
++
++static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
++{
++#if defined(_WIN32)
++    if (g_ac97_page
++            && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+         uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+ 
+         if (fault >= (uintptr_t)g_ac97_page
+                 && fault < (uintptr_t)g_ac97_page + AC97_TRAP_BYTES) {
+-            if (!VirtualProtect(g_ac97_page, AC97_TRAP_BYTES,
+-                                PAGE_READWRITE, &old))
+-                return EXCEPTION_CONTINUE_SEARCH;
+-            s_ac97_stepping = 1;
+-            ep->ContextRecord->EFlags |= 0x100u;   /* TF: step the write */
+-            return EXCEPTION_CONTINUE_EXECUTION;
++            uint32_t off = (uint32_t)(fault - (uintptr_t)g_ac97_page);
++            const uint8_t *ip;
++            int ok;
++
++            AcquireSRWLockExclusive(&s_ac97_lock);
++            ok = mmio_emulate(ep->ContextRecord, off, NULL, ac97_model_rd, ac97_model_wr);
++            ReleaseSRWLockExclusive(&s_ac97_lock);
++            if (ok)
++                return EXCEPTION_CONTINUE_EXECUTION;
++            ip = (const uint8_t *)ep->ContextRecord->Rip;
++            fprintf(stderr, "  AC97: undecoded access at +0x%03X:"
++                            " %02X %02X %02X %02X %02X %02X %02X %02X\n",
++                    off, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
++            fflush(stderr);
+         }
+     }
+ #else
+     /* The non-Windows VEH shim never fires and EXCEPTION_POINTERS is
+      * opaque there, so there is nothing to decode. */
+     (void)ep;
+-    (void)s_ac97_stepping;
+     (void)ac97_clear_reset_bits;
+ #endif
+     return EXCEPTION_CONTINUE_SEARCH;
+@@ -765,10 +805,13 @@ static void ac97_arm_write_trap(void)
+ #endif
+     /* First, so it runs before the game target's own crash reporter, which
+      * would otherwise print the write as an access violation. */
++#if defined(_WIN32)
++    memcpy(s_ac97_model, g_ac97_page, AC97_TRAP_BYTES);   /* codec ready and all */
++#endif
+     g_ac97_veh = AddVectoredExceptionHandler(1, ac97_write_veh);
+     if (!g_ac97_veh
+             || !VirtualProtect(g_ac97_page, AC97_TRAP_BYTES,
+-                               PAGE_READONLY, &old)) {
++                               PAGE_NOACCESS, &old)) {
+         if (g_ac97_veh) {
+             RemoveVectoredExceptionHandler(g_ac97_veh);
+             g_ac97_veh = NULL;
+@@ -1323,6 +1366,55 @@ static void fence_mirrors_tick(void)
      }
  }
  
@@ -21698,7 +21943,7 @@ index 36739a1..a22f26b 100644
  static int s_nv2a_trace = 0;
  /* The per-kick DMA_PUT line, only on an explicit RECOMP_NV2A_TRACE. The
   * executor sets s_nv2a_trace too, and a line plus an fflush per kick is
-@@ -1408,19 +1477,98 @@ static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
+@@ -1408,19 +1500,98 @@ static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
   * and a level load, thousands of kickoffs long, looked frozen. Clearing them
   * from inside the walk answers the kickoff within a few hundred commands,
   * without a thread of its own spinning on a host core. */
@@ -21798,7 +22043,7 @@ index 36739a1..a22f26b 100644
          /* Once the vblank is delivered its two bits belong to the
           * vblank-ack thread (kernel_bridge.c), which clears them on the
           * DPC's ack. Cleared here too, a pass that landed between the
-@@ -1445,9 +1593,9 @@ static void nv2a_ack_busy_bits(int flip_held)
+@@ -1445,9 +1616,9 @@ static void nv2a_ack_busy_bits(int flip_held)
          if (!(v & vbl))
              mask &= ~vbl;
          else {
@@ -21811,7 +22056,7 @@ index 36739a1..a22f26b 100644
                  mask &= ~vbl;
          }
          /* With software-method traps on, PGRAPH_INTR is write-1-to-clear
-@@ -1461,9 +1609,12 @@ static void nv2a_ack_busy_bits(int flip_held)
+@@ -1461,9 +1632,12 @@ static void nv2a_ack_busy_bits(int flip_held)
          }
          /* Interlocked: the vblank-ack thread and the guest change other
           * bits of the same word meanwhile. */
@@ -21825,7 +22070,7 @@ index 36739a1..a22f26b 100644
  }
  
  void xbox_Nv2aAckBusyBits(void)
-@@ -1724,6 +1875,82 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+@@ -1724,6 +1898,82 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
  int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
  #endif
  
@@ -21908,7 +22153,7 @@ index 36739a1..a22f26b 100644
  static DWORD WINAPI nv2a_ack_thread(LPVOID param)
  {
      volatile uint32_t *regs = (volatile uint32_t *)param;
-@@ -1742,6 +1969,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1742,6 +1992,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          extern int nv2a_pb_exec_flip_poll(void);
          int flip_held = nv2a_pb_exec_flip_poll();
          nv2a_ack_busy_bits(flip_held);
@@ -21921,7 +22166,7 @@ index 36739a1..a22f26b 100644
          for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
              volatile uint32_t *r =
                  (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
-@@ -1762,7 +1995,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1762,7 +2018,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           *
           * The advance now happens after the scan, further down, which is
           * also the only ordering that gives the title real back-pressure. */
@@ -21937,7 +22182,7 @@ index 36739a1..a22f26b 100644
          dsp_ack_tick();
          poke_tick();
          counter_mirrors_tick();
-@@ -1790,8 +2030,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1790,8 +2053,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
              static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
              DWORD now_ms = GetTickCount();
              uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
@@ -21950,7 +22195,7 @@ index 36739a1..a22f26b 100644
                  /* Survey the segment the title just submitted, once. */
                  {
                      extern void nv2a_pb_scan(uint32_t);
-@@ -1836,19 +2080,55 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1836,19 +2103,55 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                           * wrap, not a rewind: the scan follows the JUMP the
                           * title left at the wrap. Without one, the ring is
                           * taken to start at the lowest PUT seen. */
@@ -22015,7 +22260,7 @@ index 36739a1..a22f26b 100644
                          }
                      }
                      /* Periodic, because what the title submits at init is not
-@@ -1878,6 +2158,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1878,6 +2181,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      get_written = put;
                  }
                  last_put = put; last_put_ms = now_ms;
@@ -22024,7 +22269,7 @@ index 36739a1..a22f26b 100644
                  /* GET as well as PUT. A title that stops submitting has either
                   * finished or is spinning on the GPU catching up, and only GET
                   * tells those apart -- D3D waits for GET to reach PUT before it
-@@ -1922,9 +2204,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1922,9 +2227,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           * hardware whether or not anyone is asleep. GetTickCount() shares the
           * millisecond unit, so the rate matches. */
          *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
@@ -22038,7 +22283,7 @@ index 36739a1..a22f26b 100644
      }
      return 0;
  }
-@@ -2003,6 +2287,17 @@ extern volatile uint32_t g_icall_trace_idx;
+@@ -2003,6 +2310,17 @@ extern volatile uint32_t g_icall_trace_idx;
  void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                                uint32_t edi0, uint32_t esp0)
  {
@@ -22056,7 +22301,7 @@ index 36739a1..a22f26b 100644
      enum { SLOTS = 32 };
      static uint32_t seen[SLOTS];
      static uint64_t hits[SLOTS];
-@@ -2718,6 +3013,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
+@@ -2718,6 +3036,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
                  WD_NV2A(NV2A_PFIFO_DMA_PUT), WD_NV2A(NV2A_PFIFO_DMA_GET),
                  WD_NV2A(NV2A_PFIFO_REF), WD_NV2A(NV2A_PFIFO_DMA_SUBROUTINE));
  #undef WD_NV2A
@@ -22074,7 +22319,7 @@ index 36739a1..a22f26b 100644
      }
  
      for (i = 0; i < 400 && esp; i++) {
-@@ -3775,6 +4081,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3775,6 +4104,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
      }
  
@@ -22120,7 +22365,7 @@ index 36739a1..a22f26b 100644
      /* Guest address space above the mirrors, for titles that ask for a specific
       * high address. RECOMP_EXT_VMA; a no-op without it. Straight after the
       * mirrors, while a fixed host address is still likely to be free. */
-@@ -3844,6 +4189,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3844,6 +4212,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              ? layout_map_view(g_contig_mapping, tiled_size,
                                (LPVOID)tiled_native)
              : NULL;
@@ -22128,7 +22373,7 @@ index 36739a1..a22f26b 100644
          if (g_tiled_view) {
              /* Prove the alias rather than assert it. Everything the title
               * renders goes through this window and is read back through the
-@@ -3960,6 +4306,11 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -3960,6 +4329,11 @@ void xbox_MemoryLayoutShutdown(void)
       * tiled alias, and every one of those comes back as "failed" while init
       * still returns TRUE because they are best-effort. The result is a layout
       * that looks initialised and has no device apertures at all. */
@@ -22140,7 +22385,7 @@ index 36739a1..a22f26b 100644
      if (g_tiled_view) {
          UnmapViewOfFile(g_tiled_view);
          g_tiled_view = NULL;
-@@ -4145,6 +4496,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
+@@ -4145,6 +4519,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
      return 1;
  }
  
@@ -22183,7 +22428,7 @@ index 36739a1..a22f26b 100644
  /* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
   * front of and behind the piece stays free. Returns 0 when the block has no
   * room for them. Caller holds g_heap_lock. */
-@@ -4442,6 +4829,130 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4442,6 +4852,130 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -22314,7 +22559,7 @@ index 36739a1..a22f26b 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5008,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5031,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -22323,7 +22568,7 @@ index 36739a1..a22f26b 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5036,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5059,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -22339,7 +22584,7 @@ index 36739a1..a22f26b 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4613,13 +5135,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5158,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -22364,7 +22609,7 @@ index 36739a1..a22f26b 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5200,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5223,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -22441,13 +22686,10 @@ index 36739a1..a22f26b 100644
 -        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
 -    }
 -    return -1;
-+    return g_memory_size < XBOX_RAM_PHYS_MAX ? (uint32_t)g_memory_size
-+                                             : XBOX_RAM_PHYS_MAX;
- }
- 
+-}
+-
 -void xbox_PhysNoteRamName(uint32_t va)
-+uint32_t xbox_PhysFromRamVa(uint32_t va)
- {
+-{
 -    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
 -        int i;
 -        g_phys_ram_named[va / CONTIG_PAGE] = 1;
@@ -22461,9 +22703,8 @@ index 36739a1..a22f26b 100644
 -            g_heap_blocks[i].named = 1;
 -        ReleaseSRWLockShared(&g_heap_lock);
 -    }
-+    return va < ram_phys_span() ? XBOX_RAM_PHYS_BASE + va : va;
- }
- 
+-}
+-
 -/* Whether physical byte `pa` is RAM the title named, at byte precision.
 - *
 - * The page map says a heap page was named; a page is 4 KB and is shared.
@@ -22485,9 +22726,8 @@ index 36739a1..a22f26b 100644
 -    named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
 -    ReleaseSRWLockShared(&g_heap_lock);
 -    return named;
-+int xbox_PhysIsRam(uint32_t phys)
-+{
-+    return phys >= XBOX_RAM_PHYS_BASE && phys - XBOX_RAM_PHYS_BASE < ram_phys_span();
++    return g_memory_size < XBOX_RAM_PHYS_MAX ? (uint32_t)g_memory_size
++                                             : XBOX_RAM_PHYS_MAX;
  }
  
 -/* A heap page's physical number in the first RAM mirror.
@@ -22527,7 +22767,8 @@ index 36739a1..a22f26b 100644
 -}
 -
 -uint32_t xbox_PhysRamName(uint32_t va)
--{
++uint32_t xbox_PhysFromRamVa(uint32_t va)
+ {
 -    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
 -        uint32_t alias = xbox_PhysRamAlias();
 -        if (alias)
@@ -22535,15 +22776,17 @@ index 36739a1..a22f26b 100644
 -        xbox_PhysNoteRamName(va);
 -    }
 -    return va;
--}
--
++    return va < ram_phys_span() ? XBOX_RAM_PHYS_BASE + va : va;
+ }
+ 
 -/* Heap block m is free (and merged with any free neighbours): its pages name
 - * nothing now, except an edge page it shares with a live block. Index order is
 - * address order, so the blocks that can share an edge page are the nearest
 - * ones on either side; empty slots (size 0) and free blocks are stepped over.
 - * Caller holds g_heap_lock. */
 -static void heap_forget_ram_names(int m)
--{
++int xbox_PhysIsRam(uint32_t phys)
+ {
 -    uint32_t lo = g_heap_blocks[m].addr;
 -    int64_t first, last;
 -
@@ -22576,11 +22819,13 @@ index 36739a1..a22f26b 100644
 -        last = (int64_t)CONTIG_PAGES - 1;
 -    for (int64_t p = first; p <= last; p++)
 -        g_phys_ram_named[p] = 0;
--}
-+/* Whether the RAM view at XBOX_CONTIG_BASE + XBOX_RAM_PHYS_BASE is mapped and
-+ * verified, so 0x80000000 | P can be dereferenced for a RAM number P. */
++    return phys >= XBOX_RAM_PHYS_BASE && phys - XBOX_RAM_PHYS_BASE < ram_phys_span();
+ }
  
 -const volatile uint8_t *xbox_PhysRamNameMap(void)
++/* Whether the RAM view at XBOX_CONTIG_BASE + XBOX_RAM_PHYS_BASE is mapped and
++ * verified, so 0x80000000 | P can be dereferenced for a RAM number P. */
++
 +int xbox_PhysRamViewMapped(void)
  {
 -    return g_phys_ram_named;
@@ -22588,7 +22833,7 @@ index 36739a1..a22f26b 100644
  }
  
  
-@@ -5015,15 +5405,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
+@@ -5015,15 +5428,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
      if (!xbox_va)
          return 0;
      AcquireSRWLockShared(&g_heap_lock);
@@ -22607,7 +22852,7 @@ index 36739a1..a22f26b 100644
      ReleaseSRWLockShared(&g_heap_lock);
      return r;
  }
-@@ -5042,10 +5426,8 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5042,10 +5449,8 @@ void xbox_HeapFree(uint32_t xbox_va)
                  frees, xbox_va, g_heap_block_count);
          fflush(stderr);
      }
@@ -22620,7 +22865,7 @@ index 36739a1..a22f26b 100644
          g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
          if (++matched % 512 == 0) {
              fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
-@@ -5063,7 +5445,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5063,7 +5468,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -22629,7 +22874,7 @@ index 36739a1..a22f26b 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5071,18 +5453,13 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5071,18 +5476,13 @@ void xbox_HeapFree(uint32_t xbox_va)
              if (n < g_heap_block_count && g_heap_blocks[n].free &&
                  g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                  g_heap_blocks[i].size += g_heap_blocks[n].size;

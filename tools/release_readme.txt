@@ -88,3 +88,5 @@ LEGAL
   The Shader setting uses librashader (MPL-2.0), included unmodified as
   librashader.dll; where its source is, and its licence, are in the licenses
   folder. The shader presets keep their own licences (shaders\README.txt).
+  msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll are Microsoft's Visual
+  C++ runtime, included unmodified.
