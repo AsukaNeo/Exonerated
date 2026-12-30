@@ -17,6 +17,7 @@
 <p align="center">
   <a href="https://decompbuddy.com/games/deathrow-exonerated-xbox"><img alt="Listed on Decomp Buddy" src="https://decompbuddy.com/badge.svg"></a>
   <a href="https://decompbuddy.com/games/deathrow-exonerated-xbox?install"><img alt="Install With Decomp Buddy" src="https://decompbuddy.com/install-button.svg"></a>
+  <a href="https://recomplauncher.com/game/exonerated"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></a>
 </p>
 
 <p align="center">
@@ -28,11 +29,6 @@
   &nbsp;·&nbsp; <a href="#more-from-me">More from me</a>
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
-
-> [!NOTE]
-> Version 1.2. Full matches play from start to finish and Conquest works. A few
-> small graphics glitches remain. If you hit something, please
-> [open an issue](https://github.com/AsukaNeo/Exonerated/issues/new/choose).
 
 ## About
 
