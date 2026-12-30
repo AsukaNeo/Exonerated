@@ -3,7 +3,7 @@
 What changed in each download. The [Releases](https://github.com/AsukaNeo/Exonerated/releases)
 page has the zips.
 
-## Unreleased
+## 1.4.0 (2026-12-30)
 
 - **New title card.** The menu is a list on a slanted panel with the logo on
   the right: Play, Update (when there is one), Settings, More Ports and Exit to
@@ -27,6 +27,17 @@ page has the zips.
 - Keys pressed quickly in the menus are no longer lost.
 - **The title card always shows.** An Enter or A still held from starting the
   game no longer presses Play before you've seen it.
+- **F10 and Back+Start open the settings from the title card** too, not only in
+  play.
+- **Starts on a clean Windows.** The Microsoft runtime files the game needs are
+  now in the zip.
+- Fixed a rare black screen or freeze at start-up, and sound that could clip
+  when many voices played at once.
+- Can be set up and updated by RecompLauncher. Started from there, the game
+  leaves updates to it.
+- On Intel graphics, a workaround for small light squares flickering on some
+  surfaces. Not tested on an Intel card yet.
+- Fixed two comparisons in the game's translated code that always went one way.
 - **A damaged disc image is refused** during setup, instead of installing a game
   with files missing.
 - **Linux (test).** A native Linux download with the Vulkan renderer. No
