@@ -1,12 +1,12 @@
 /*
  * The game check (game_check.h): SHA-1 of default.xbe through Windows' own
- * BCrypt, compared with the supported release's.
+ * BCrypt, or the toolkit's on Linux, compared with the supported release's.
  */
 #if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
 #else
-#include <openssl/sha.h>
+#include "kernel/kernel.h"
 #endif
 #include <string.h>
 
@@ -56,7 +56,17 @@ static int sha1_hex(const void *data, size_t size, char out[41])
     unsigned char digest[20];
     int i;
 
-    SHA1((const unsigned char *)data, size, digest);
+    const unsigned char *p = (const unsigned char *)data;
+    XBOX_SHA_CONTEXT sha;
+
+    xbox_XcSHAInit(&sha);
+    while (size) {
+        ULONG n = size > 0x1000000u ? 0x1000000u : (ULONG)size;
+        xbox_XcSHAUpdate(&sha, p, n);
+        p += n;
+        size -= n;
+    }
+    xbox_XcSHAFinal(&sha, digest);
     for (i = 0; i < 20; i++) {
         out[2 * i] = hex[digest[i] >> 4];
         out[2 * i + 1] = hex[digest[i] & 15];

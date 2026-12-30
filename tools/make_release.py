@@ -16,6 +16,12 @@ no CI can build it. This script:
   3. zips it, then checks the zip holds exactly the allow-list, no game files,
      and no copy of the game's default.xbe inside the exe.
 
+Run on Linux, it makes the Linux download instead, a .tar.gz: the exe alone,
+with SDL2 and the rest linked in, so that it needs only glibc (GLIBC_MAX or
+newer). SDL2 has to be a static build of its own that loads the system's
+libraries as it starts, which a distribution's libSDL2.a does not; give its
+folder with SDL2_DIR. docs/developers.md has the commands.
+
 Nothing is published: upload the zip yourself (a GitHub release draft).
 """
 import argparse
@@ -26,12 +32,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLKIT = os.path.abspath(os.path.join(ROOT, "..", "xboxrecomp"))
 BUILD = os.path.join(ROOT, "build-release")
 DIST = os.path.join(ROOT, "dist")
+LINUX = sys.platform.startswith("linux")
+GLIBC_MAX = (2, 35)         # Ubuntu 22.04, Debian 12, Fedora 36
 
 # The Shader setting: the presets in assets/shaders, and the librashader build
 # that runs them. That build is made by hand once per version and isn't kept in
@@ -89,8 +98,31 @@ def runtime_dlls():
             for n in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")}
 
 
+def toolkit_licenses():
+    """The licences both downloads carry."""
+    return {
+        "licenses/Exonerated-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
+        "licenses/Exonerated-NOTICE.txt": os.path.join(ROOT, "NOTICE"),
+        "licenses/xboxrecomp-LICENSE.txt": os.path.join(TOOLKIT, "LICENSE"),
+        "licenses/xboxrecomp-NOTICE.txt": os.path.join(TOOLKIT, "NOTICE"),
+        "licenses/LGPL-2.1.txt": os.path.join(TOOLKIT, "LICENSES", "LGPL-2.1.txt"),
+        # glslang is linked in for the Vulkan renderer (xboxrecomp NOTICE).
+        "licenses/glslang-LICENSE.txt": os.path.join(ROOT, "licenses", "glslang-LICENSE.txt"),
+    }
+
+
 # Published name -> source. Nothing else may be in the zip.
 def allow_list(exe):
+    if LINUX:
+        return {
+            "Exonerated": exe,
+            "README.txt": None,                 # generated
+            "hud_textures.txt": os.path.join(ROOT, "assets", "hud_textures.txt"),
+            **toolkit_licenses(),
+            "licenses/SDL2-LICENSE.txt": os.path.join(ROOT, "licenses", "SDL2-LICENSE.txt"),
+            "licenses/zlib-LICENSE.txt": os.path.join(ROOT, "licenses", "zlib-LICENSE.txt"),
+            "licenses/DejaVu-LICENSE.txt": os.path.join(ROOT, "licenses", "DejaVu-LICENSE.txt"),
+        }
     lib = librashader_dir()
     return {
         "Exonerated.exe": exe,
@@ -102,13 +134,7 @@ def allow_list(exe):
         "hud_textures.txt": os.path.join(ROOT, "assets", "hud_textures.txt"),
         # No vulkan.pipelist: its vertex shaders are translated from the game's own
         # vertex programs. Each player's PC builds its own in shadercache.
-        "licenses/Exonerated-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
-        "licenses/Exonerated-NOTICE.txt": os.path.join(ROOT, "NOTICE"),
-        "licenses/xboxrecomp-LICENSE.txt": os.path.join(TOOLKIT, "LICENSE"),
-        "licenses/xboxrecomp-NOTICE.txt": os.path.join(TOOLKIT, "NOTICE"),
-        "licenses/LGPL-2.1.txt": os.path.join(TOOLKIT, "LICENSES", "LGPL-2.1.txt"),
-        # glslang is linked in for the Vulkan renderer (xboxrecomp NOTICE).
-        "licenses/glslang-LICENSE.txt": os.path.join(ROOT, "licenses", "glslang-LICENSE.txt"),
+        **toolkit_licenses(),
         "librashader.dll": os.path.join(lib, "librashader.dll"),
         "licenses/librashader-LICENSE.txt": os.path.join(lib, "LICENSE.md"),
         "licenses/librashader-SOURCE.txt": os.path.join(lib, "SOURCE.txt"),
@@ -135,11 +161,32 @@ def git_version():
 
 
 def find_game_xbe():
-    for d in (os.path.join(ROOT, "game"), os.path.join(TOOLKIT, "game_files")):
+    for d in (os.environ.get("RECOMP_GAME_DIR") or "", os.path.join(ROOT, "game"), os.path.join(TOOLKIT, "game_files")):
         p = os.path.join(d, "default.xbe")
         if os.path.isfile(p):
             return p
     return None
+
+
+def verify_linux(tar_path, exe):
+    """What the exe asks of the player's system, and that it can be run."""
+    problems = []
+    env = dict(os.environ, LC_ALL="C")
+    out = subprocess.run(["objdump", "-p", exe], capture_output=True, text=True,
+                         check=True, env=env).stdout
+    needs = set(re.findall(r"NEEDED\s+(\S+)", out))
+    extra = needs - {"libc.so.6", "libm.so.6", "ld-linux-x86-64.so.2"}
+    if extra:
+        problems.append("the exe needs %s from the player's system" % ", ".join(sorted(extra)))
+    newest = max(tuple(int(n) for n in v.split("."))
+                 for v in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", out))
+    if newest > GLIBC_MAX:
+        problems.append("the exe needs glibc %d.%d (see src/glibc_posix.c)" % newest[:2])
+    with tarfile.open(tar_path) as t:
+        for m in t:
+            if m.mode != (0o755 if m.name.endswith("/Exonerated") else 0o644):
+                problems.append("wrong permissions: " + m.name)
+    return problems
 
 
 def verify(zip_path, names, exe_bytes):
@@ -148,8 +195,12 @@ def verify(zip_path, names, exe_bytes):
     for dll in set(re.findall(rb"(?:msvcp|vcruntime|concrt|vcomp)[0-9a-z_]*\.dll", exe_bytes.lower())):
         if dll.decode() not in names:
             problems.append("the exe needs %s, which the zip lacks" % dll.decode())
-    with zipfile.ZipFile(zip_path) as z:
-        listed = [i.filename for i in z.infolist() if not i.is_dir()]
+    if LINUX:
+        with tarfile.open(zip_path) as t:
+            listed = [m.name for m in t if not m.isdir()]
+    else:
+        with zipfile.ZipFile(zip_path) as z:
+            listed = [i.filename for i in z.infolist() if not i.is_dir()]
     root = listed[0].split("/", 1)[0] + "/" if listed else ""
     rel = sorted(n[len(root):] for n in listed)
     if rel != sorted(names):
@@ -217,9 +268,18 @@ def main():
         version += "-dirty" if not version.endswith("-dirty") else ""
 
     if not args.skip_build:
-        run(["cmake", "-S", ".", "-B", BUILD, "-DDR_RELEASE=ON", "-DDR_VERSION=" + version])
-        run(["cmake", "--build", BUILD, "--config", "Release"])
+        conf = ["cmake", "-S", ".", "-B", BUILD, "-DDR_RELEASE=ON", "-DDR_VERSION=" + version]
+        if LINUX:
+            conf += ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=clang",
+                     "-DCMAKE_CXX_COMPILER=clang++", "-DZLIB_USE_STATIC_LIBS=ON"]
+        run(conf)
+        run(["cmake", "--build", BUILD, "--config", "Release", "--parallel"])
     exe = os.path.join(BUILD, "Release", "deathrow_recomp.exe")
+    if LINUX:
+        built = os.path.join(BUILD, "deathrow_recomp")
+        exe = built + ".stripped"
+        if os.path.isfile(built):
+            run(["strip", "-o", exe, built])
     if not os.path.isfile(exe):
         sys.exit("no release exe at %s; build it first" % exe)
 
@@ -236,18 +296,32 @@ def main():
             if not os.path.isfile(src):
                 sys.exit("missing %s (for %s)" % (src, dest))
             shutil.copyfile(src, out)
-    readme = open(os.path.join(ROOT, "tools", "release_readme.txt"), encoding="utf-8").read()
-    with open(os.path.join(stage, "README.txt"), "w", encoding="utf-8", newline="\r\n") as f:
+    readme = open(os.path.join(ROOT, "tools", "release_readme_linux.txt" if LINUX else
+                               "release_readme.txt"), encoding="utf-8").read()
+    with open(os.path.join(stage, "README.txt"), "w", encoding="utf-8",
+              newline="\n" if LINUX else "\r\n") as f:
         f.write(readme.replace("{version}", version))
 
-    zip_path = os.path.join(DIST, name + "-windows-x64.zip")
+    zip_path = os.path.join(DIST, name + ("-linux-x64.tar.gz" if LINUX else "-windows-x64.zip"))
     if os.path.exists(zip_path):
         os.remove(zip_path)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for dest in files:
-            z.write(os.path.join(stage, *dest.split("/")), name + "/" + dest)
+    if LINUX:
+        def plain(m):           # nothing about this machine's user in it
+            m.uid = m.gid = 0
+            m.uname = m.gname = ""
+            m.mode = 0o755 if m.name.endswith("/Exonerated") else 0o644
+            return m
+        with tarfile.open(zip_path, "w:gz", compresslevel=9) as t:
+            for dest in files:
+                t.add(os.path.join(stage, *dest.split("/")), name + "/" + dest, filter=plain)
+    else:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for dest in files:
+                z.write(os.path.join(stage, *dest.split("/")), name + "/" + dest)
 
     problems = verify(zip_path, list(files), open(exe, "rb").read())
+    if LINUX:
+        problems += verify_linux(zip_path, exe)
     if problems:
         for p in problems:
             print("PROBLEM:", p)

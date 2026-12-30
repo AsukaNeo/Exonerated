@@ -70,7 +70,29 @@ contains raw bytes from the game's `default.xbe`. It also writes a
 `SHA256SUMS.txt` beside the zip. Upload both yourself, as a draft release
 first.
 
-What the player sees: with no game found, the program asks for the disc
+### The Linux download
+
+The same script, run on Linux, makes `Exonerated-<version>-linux-x64.tar.gz`.
+It needs clang, CMake, SDL2's own source and the headers of X11, Wayland,
+PulseAudio, ALSA, D-Bus and udev (Ubuntu's `libsdl2-dev` brings those).
+Build SDL2 once, as a static library that loads the system's libraries when
+the game starts, and without the glibc functions older systems lack:
+
+```bash
+cmake -S SDL2-2.32.10 -B sdl-build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=$HOME/sdl2 -DSDL_SHARED=OFF -DSDL_STATIC=ON \
+    -DSDL_STATIC_PIC=ON -DSDL_KMSDRM=OFF -DSDL_IBUS=OFF -DHAVE_STRLCPY=0 \
+    -DHAVE_STRLCAT=0 -DHAVE_WCSLCPY=0 -DHAVE_WCSLCAT=0
+cmake --build sdl-build --parallel && cmake --install sdl-build
+SDL2_DIR=$HOME/sdl2/lib/cmake/SDL2 python3 tools/make_release.py --version 1.4.0
+```
+
+It also fails if the program needs any library besides glibc, or a glibc
+newer than 2.35.
+
+### What the player sees
+
+With no game found, the program asks for the disc
 image or `default.xbe` (or you can drop one onto the exe). It checks the
 game before copying anything, unpacks a disc image into `game.partial`, and
 renames it to `game` once it's complete. Saves live in a `saves` folder next

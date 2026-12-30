@@ -66,10 +66,18 @@ set(GAME_SOURCES
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
 if(NOT WIN32)
-    find_package(OpenSSL REQUIRED)
     # Linux: its own start, and none of the Windows resources and libraries.
     add_executable(${PROJECT_NAME} src/main_posix.c src/home_posix.c src/game_check.c src/game_import.c src/xiso.c src/recomp_manual.c ${RECOMP_GEN_SOURCES})
-    target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp OpenSSL::Crypto m)
+    target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp m)
+    # Only the libraries it really uses: the toolkit names more.
+    target_link_options(${PROJECT_NAME} PRIVATE -Wl,--as-needed)
+    # A download (tools/make_release.py) also runs on systems older than this one.
+    option(DR_RELEASE "Build for a downloadable release" OFF)
+    if(DR_RELEASE)
+        target_sources(${PROJECT_NAME} PRIVATE src/glibc_posix.c)
+        set_source_files_properties(src/glibc_posix.c PROPERTIES COMPILE_OPTIONS "-fno-builtin")
+        target_link_options(${PROJECT_NAME} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
     target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
         ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/templates/runtime)
