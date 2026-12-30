@@ -23,6 +23,7 @@
 #include <xbox/xboxrecomp.h>
 #include "game_check.h"
 #include "game_import.h"
+#include "home_posix.h"
 #include "fb_setup.h"
 
 #define DR_ENTRY_POINT 0x0018E88A
@@ -45,6 +46,7 @@ extern void xbox_LauncherRun(const char *version);
 extern int  xbox_FramebufferWindowGpu(void);
 
 static char s_game_dir[4096];
+static char s_data_dir[4096];              /* partition images and caches */
 static void *s_xbe;
 static size_t s_xbe_size;
 extern struct MCPXAPUState *g_apu_state;
@@ -133,7 +135,7 @@ static int guest_main(void)
         fprintf(stderr, "[BOOT] emulated APU %s\n", g_apu_state ? "up" : "FAILED to initialise");
     }
     xbox_kernel_init();
-    xbox_path_init(s_game_dir, getenv("RECOMP_SAVE_DIR"));
+    xbox_path_init(s_game_dir, s_data_dir);
     xbox_kernel_bridge_init();
     xbox_OhciInit();
     g_esp = XBOX_STACK_TOP;
@@ -147,33 +149,6 @@ static int guest_main(void)
     printf("Game returned.\n");
     xbox_kernel_shutdown();
     return 0;
-}
-
-/* Where Exonerated keeps the unpacked game and its settings: the program's
- * own folder, as on Windows, or ~/.local/share/exonerated where that is read
- * only (an AppImage, /usr). */
-static void home_dir(char *out, size_t n)
-{
-    const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-    char *p;
-    ssize_t k = readlink("/proc/self/exe", out, n - 1);
-    if (k > 0) {
-        out[k] = 0;
-        if ((p = strrchr(out, '/')) != NULL)
-            *p = 0;
-        if (access(out, W_OK) == 0)
-            return;
-    }
-    if (xdg && *xdg == '/')
-        snprintf(out, n, "%s/exonerated", xdg);
-    else
-        snprintf(out, n, "%s/.local/share/exonerated", home && *home ? home : ".");
-    for (p = out + 1; (p = strchr(p, '/')) != NULL; p++) {
-        *p = 0;
-        mkdir(out, 0755);
-        *p = '/';
-    }
-    mkdir(out, 0755);
 }
 
 /* dir, if it holds the game: s_game_dir, and its default.xbe in xbe. */
@@ -210,6 +185,8 @@ static int find_game(const char *home, const char *arg, char *xbe, size_t n)
     snprintf(dir, sizeof dir, "%s/game", home);
     if (try_game_dir(dir, xbe, n) || try_game_dir("game", xbe, n))
         return 1;
+    if (dr_program_dir(dir, sizeof dir - 8) && try_game_dir(strcat(dir, "/game"), xbe, n))
+        return 1;                            /* beside a program in a read-only place */
     if (dr_game_import(home, NULL, dir, sizeof dir) && try_game_dir(dir, xbe, n)) {
         xbox_SetupClose();
         return 1;
@@ -234,10 +211,16 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    home_dir(home, sizeof home);
-    if (!getenv("RECOMP_INI")) {            /* one in the working directory, or home's */
-        char *cwd = access("exonerated.ini", F_OK) == 0 ? getcwd(NULL, 0) : NULL;
-        snprintf(path, sizeof path, "%s/exonerated.ini", cwd ? cwd : home);
+    dr_home_dir(home, sizeof home);
+    {
+        const char *ini = getenv("RECOMP_INI");
+        char *cwd = NULL;
+        if (!ini || !*ini)
+            snprintf(path, sizeof path, "%s/exonerated.ini", home);
+        else if (*ini == '/' || (cwd = getcwd(NULL, 0)) == NULL)
+            snprintf(path, sizeof path, "%s", ini);
+        else
+            snprintf(path, sizeof path, "%s/%s", cwd, ini);   /* the working folder changes below */
         free(cwd);
         setenv("RECOMP_INI", path, 1);
     }
@@ -266,6 +249,13 @@ int main(int argc, char **argv)
                 "Linux allows it by default. A container, a sandbox, a debugger or a stricter security "
                 "setting can turn it off: kernel.yama.ptrace_scope has to be 0 or 1, or "
                 "kernel.perf_event_paranoid 2 or lower.");
+        return 1;
+    }
+    if (!dr_home_setup(home, s_game_dir, s_data_dir, sizeof s_data_dir)) {
+        snprintf(msg, sizeof msg,
+                 "Your saves and settings can't be kept in this folder:\n\n%s\n\n"
+                 "It can't be written to, or its path is too long. Move Exonerated to another folder.", home);
+        give_up(msg);
         return 1;
     }
     default_env();

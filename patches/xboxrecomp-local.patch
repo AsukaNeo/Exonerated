@@ -6878,7 +6878,7 @@ index 2c61727..145ec49 100644
 +    fprintf(stderr, "\n"); fflush(stderr);
 +}
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
-index 398ae5e..3b76630 100644
+index 398ae5e..0dd99e3 100644
 --- a/src/kernel/kernel_file.c
 +++ b/src/kernel/kernel_file.c
 @@ -404,13 +404,23 @@ NTSTATUS __stdcall xbox_NtCreateFile(
@@ -6995,6 +6995,30 @@ index 398ae5e..3b76630 100644
              WCHAR pattern_wide[MAX_PATH];
              MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
                                  pattern_wide, MAX_PATH);
+@@ -1284,6 +1314,23 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+         return STATUS_OBJECT_PATH_NOT_FOUND;
+     }
+ 
++    /* A ':' past the drive letter. Neither the Xbox's file system nor
++     * Windows (error 123) takes one in a name, but POSIX does: Deathrow makes
++     * each folder of a save's path on the disc drive as well ("D:\\U:"), and
++     * that left folders in the player's game files. */
++    {
++        const char *name = get_xbox_path(ObjectAttributes);
++        const char *colon = name ? strrchr(name, ':') : NULL;
++        if (colon && colon - name != 1 && !(colon - name == 5 && !strncmp(name, "\\??\\", 4))) {
++            g_xbox_last_file_error = 123u;
++            if (IoStatusBlock) {
++                IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
++                IoStatusBlock->Information = 0;
++            }
++            return STATUS_UNSUCCESSFUL;
++        }
++    }
++
+     int fd;
+ 
+     /* FILE_NON_DIRECTORY_FILE means "fail if this is a directory", and
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
 index 38aeeaf..fa71054 100644
 --- a/src/kernel/kernel_hal.c
@@ -7706,10 +7730,10 @@ index 0000000..d0b2adc
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..239e558
+index 0000000..50a7766
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4573 @@
+@@ -0,0 +1,4582 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -8219,6 +8243,15 @@ index 0000000..239e558
 +
 +static uint64_t shader_use_serial;
 +
++/* The path whose folder holds shadercache: the program's own, or, off
++ * Windows, a file in RECOMP_CACHE_DIR when a title sets it (its program may
++ * sit in a read-only place). */
++#if defined(_WIN32)
++#define cache_base_name GetModuleFileNameA
++#else
++#define cache_base_name xr_cache_base_name
++#endif
++
 +/* D3DCompile through a disk cache: shadercache\ beside the exe, one file per
 + * compiled shader, named by a hash of everything that went into it (source,
 + * macros, entry, target, flags), so a changed shader is a new file and a
@@ -8237,7 +8270,7 @@ index 0000000..239e558
 +        const char *setting = std::getenv("RECOMP_SHADER_CACHE");
 +        enabled = !setting || std::strcmp(setting, "0") != 0;
 +        char path[MAX_PATH];
-+        DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
++        DWORD length = cache_base_name(nullptr, path, MAX_PATH);
 +        if (!length || length >= MAX_PATH) enabled = 0;
 +        else {
 +            directory.assign(path, length);
@@ -18327,10 +18360,10 @@ index 0000000..056d607
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..1b379f4
+index 0000000..7b4db35
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2937 @@
+@@ -0,0 +1,2951 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -18626,6 +18659,15 @@ index 0000000..1b379f4
 + * keyed mutex armed (the window's shared frame), acquire it at key 0 (the
 + * window took the last frame) or key 1 (it did not), and release it at
 + * `release_key`. */
++/* The path whose folder holds shadercache: the program's own, or, off
++ * Windows, a file in RECOMP_CACHE_DIR when a title sets it (its program may
++ * sit in a read-only place). */
++#if defined(_WIN32)
++#define cache_base_name GetModuleFileNameA
++#else
++#define cache_base_name xr_cache_base_name
++#endif
++
 +/* The pipeline cache on disk: shadercache\vulkan.pipelines beside the exe
 + * (the directory the back end's shader cache uses), so a pipeline built in
 + * one session is a cache hit in the next instead of a first-use hitch. Read
@@ -18642,7 +18684,7 @@ index 0000000..1b379f4
 +    const char *setting = std::getenv("RECOMP_SHADER_CACHE");
 +    if (setting && !std::strcmp(setting, "0")) return;
 +    char path[MAX_PATH];
-+    DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
++    DWORD length = cache_base_name(nullptr, path, MAX_PATH);
 +    if (!length || length >= MAX_PATH) return;
 +    while (length && path[length - 1] != '\\' && path[length - 1] != '/') length--;
 +    path[length] = 0;
@@ -19962,6 +20004,11 @@ index 0000000..1b379f4
 +    while (length && path[length - 1] != '\\' && path[length - 1] != '/') length--;
 +    path[length] = 0;
 +    std::snprintf(shipped, size, "%svulkan.pipelist", path);
++#if !defined(_WIN32)
++    length = cache_base_name(nullptr, path, MAX_PATH);
++    while (length && path[length - 1] != '/') length--;
++    path[length] = 0;
++#endif
 +    if (s_cache_path[0]) std::snprintf(own, size, "%sshadercache/vulkan.pipelist", path);
 +}
 +
@@ -22050,10 +22097,10 @@ index 0000000..204ddc4
 +#endif
 diff --git a/src/kernel/vk/posix/windows.h b/src/kernel/vk/posix/windows.h
 new file mode 100644
-index 0000000..e4908d8
+index 0000000..16466a0
 --- /dev/null
 +++ b/src/kernel/vk/posix/windows.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,64 @@
 +/*
 + * windows.h (POSIX) - what the Vulkan back end's sources use of it.
 + *
@@ -22068,6 +22115,7 @@ index 0000000..e4908d8
 +#include "../../../platform/xbox_winnt.h"
 +#include <limits.h>
 +#include <stdio.h>
++#include <stdlib.h>
 +#include <unistd.h>
 +
 +/* A reference in C++, as the SDK has it; the platform layer's is C's. */
@@ -22098,6 +22146,14 @@ index 0000000..e4908d8
 +    if (n <= 0 || (DWORD)n >= size) return 0;
 +    path[n] = 0;
 +    return (DWORD)n;
++}
++/* A name in RECOMP_CACHE_DIR, or the program's path without one. */
++static inline DWORD xr_cache_base_name(void *, char *path, DWORD size)
++{
++    const char *dir = getenv("RECOMP_CACHE_DIR");
++    if (!dir || !*dir) return xr_module_file_name(nullptr, path, size);
++    int n = snprintf(path, size, "%s/x", dir);
++    return n > 0 && (DWORD)n < size ? (DWORD)n : 0;
 +}
 +#undef GetModuleFileNameA
 +#define GetModuleFileNameA xr_module_file_name

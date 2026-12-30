@@ -68,7 +68,7 @@ set(GAME_SOURCES
 if(NOT WIN32)
     find_package(OpenSSL REQUIRED)
     # Linux: its own start, and none of the Windows resources and libraries.
-    add_executable(${PROJECT_NAME} src/main_posix.c src/game_check.c src/game_import.c src/xiso.c src/recomp_manual.c ${RECOMP_GEN_SOURCES})
+    add_executable(${PROJECT_NAME} src/main_posix.c src/home_posix.c src/game_check.c src/game_import.c src/xiso.c src/recomp_manual.c ${RECOMP_GEN_SOURCES})
     target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp OpenSSL::Crypto m)
     target_include_directories(${PROJECT_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
