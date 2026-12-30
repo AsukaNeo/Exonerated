@@ -3,13 +3,13 @@
 </p>
 
 <p align="center">
-  <b><i>Deathrow</i> for the original Xbox, recompiled to run natively on Windows.</b><br>
+  <b><i>Deathrow</i> for the original Xbox, recompiled to run natively on Windows and Linux.</b><br>
   You bring your own copy of the game.
 </p>
 
 <p align="center">
   <a href="https://github.com/AsukaNeo/Exonerated/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/Exonerated?label=download&color=c8102e"></a>
-  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-blue">
+  <img alt="Platform: Windows and Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(test)-blue">
   <img alt="Original: Xbox" src="https://img.shields.io/badge/original-Xbox-107C10">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
 </p>
@@ -66,12 +66,12 @@ the game speed of the Xbox.
 
 - A few textures glitch here and there, such as stripes on the loading screen's backdrop
 - The exe isn't code signed, so Windows may warn about it (see [If something goes wrong](#if-something-goes-wrong))
-- Linux and Steam Deck through Proton or Wine are untested
+- The Linux version is a first test: no RetroArch shaders or built-in updates yet, and it hasn't been tried on a real graphics card or a Steam Deck. Please tell me how it runs.
 - No online play or System Link
-- It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other graphics cards are very welcome.
+- On Windows it has only been tested on an NVIDIA GeForce RTX 5080. Reports from other graphics cards are very welcome.
 
-Things I'd like to get to: button remapping, custom soundtracks and a Linux /
-Steam Deck build. Help with any of them is welcome.
+Things I'd like to get to: button remapping and custom soundtracks. Help with
+either is welcome.
 
 ## Getting started
 
@@ -81,7 +81,8 @@ Steam Deck build. Help with any of them is welcome.
   either as a disc image (`.iso`) or as its files (`default.xbe` and the
   `data` folder)
 - 64-bit Windows 10 or 11 and a graphics card that does Direct3D 11 (roughly
-  anything from 2012 on)
+  anything from 2012 on). For Linux: Ubuntu 22.04, Debian 12, Fedora 36 or
+  newer, 64-bit, with a Vulkan graphics driver
 - About 2 GB of free disk space: the download is about 16 MB, the copy of your
   game about 1.1 GB, and the game's own cache up to about 500 MB
 
@@ -104,6 +105,9 @@ You can check your copy before downloading:
    checks that it's the right release, then copies the game into a `game`
    folder next to the exe. That only happens the first time.
 3. You'll land on the title card: choose Play.
+
+**On Linux,** take `Exonerated-…-linux-x64.tar.gz` instead, unpack it
+(`tar xzf`) and run `./Exonerated`. The rest is the same.
 
 <p align="center">
   <img src="docs/images/title-card.png" alt="The title card: Play, Settings, More Ports, Exit to Windows" width="520">

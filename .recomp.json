@@ -13,7 +13,8 @@
   "project": "Exonerated",
   "status": "released",
   "targets": [
-    "Windows"
+    "Windows",
+    "Linux"
   ],
   "toolchain": "Xboxrecomp",
   "approach": "Static recompilation of the XBE to C with xboxrecomp; NV2A pushbuffers drawn by a Vulkan back end (up to 8x, widescreen), Direct3D 11 optional",
@@ -37,7 +38,7 @@
   "help": [
     "Texture glitches (striped pre-match loading backdrop)",
     "Testing on more graphics cards",
-    "Linux / Steam Deck build"
+    "Testing the Linux version, Steam Deck included"
   ],
   "notes": "Plays full matches start to finish. Vulkan renderer by default (Direct3D 11 as a fallback) at up to 8x the Xbox resolution, in the game's own 16:9 mode; the game's movies play in the window. Title screen and settings menu (also in game on F10) with render resolution, AF, sharpening, SMAA/FXAA, FSR 1, RetroArch shaders, HUD upscaling and frame generation; Xbox, DualShock 4 and DualSense controllers with rumble, keyboard, master volume. The download needs your own North American disc (v3): the first start copies the game from your .iso. Matches at the console's 30 fps or, as an option, 60 at the same game speed. Version 1.3. Next: the last texture glitches, testing on more GPUs."
 }
