@@ -75,6 +75,20 @@ if(NOT WIN32)
         ${XBOXRECOMP_DIR}/include ${XBOXRECOMP_DIR}/src ${XBOXRECOMP_DIR}/templates/runtime)
     target_compile_options(${PROJECT_NAME} PRIVATE -O2 -fno-strict-aliasing -fwrapv -fms-extensions -w)
     target_compile_definitions(xbox_video PRIVATE RECOMP_APP_NAME="Exonerated")
+    # The version the launcher shows, and the menu's pictures, colours,
+    # defaults and typeface in the program (Windows has them as resources).
+    set(DR_VERSION "dev" CACHE STRING "Version shown on the launcher")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE DR_VERSION="${DR_VERSION}")
+    include(${XBOXRECOMP_DIR}/cmake/EmbedResources.cmake)
+    set(DR_FONT_DIR "/usr/share/fonts/truetype/dejavu" CACHE PATH "Folder of DejaVuSans.ttf and DejaVuSans-Bold.ttf")
+    xboxrecomp_embed_resources(${PROJECT_NAME}
+        RECOMP_OVERLAY_LOGO assets/exonerated-logo.png
+        RECOMP_TITLE_CARD   assets/exonerated-wordmark.png
+        RECOMP_TITLE_MARK   assets/asukaneo-mark.png
+        RECOMP_THEME        assets/exonerated-theme.txt
+        RECOMP_DEFAULTS     assets/exonerated-defaults.ini
+        RECOMP_FONT         "${DR_FONT_DIR}/DejaVuSans.ttf"
+        RECOMP_FONT_BOLD    "${DR_FONT_DIR}/DejaVuSans-Bold.ttf")
     configure_file(assets/hud_textures.txt ${CMAKE_CURRENT_BINARY_DIR}/hud_textures.txt COPYONLY)
     return()
 endif()

@@ -17,7 +17,7 @@ from `build.bat` matches ours.
 If you work on the toolkit side, the patch comes from a local branch:
 
 ```
-git -C ../xboxrecomp diff v0.19.0 linux -- src CMakeLists.txt NOTICE tools/recomp/lifter.py tools/recomp/translator.py tools/disasm/disasm.py templates/runtime/recomp_types.h > xboxrecomp-local.patch
+git -C ../xboxrecomp diff v0.19.0 linux -- src cmake CMakeLists.txt NOTICE tools/recomp/lifter.py tools/recomp/translator.py tools/disasm/disasm.py templates/runtime/recomp_types.h > xboxrecomp-local.patch
 ```
 
 ## Old one-off scripts

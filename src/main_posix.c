@@ -1,9 +1,8 @@
 /*
  * main_posix.c - Exonerated's start on Linux (main.c is the Windows one).
  *
- * The same boot, without the launcher, the settings menu, the first-run
- * import and the crash report: the game's files come from RECOMP_GAME_DIR or
- * a "game" folder, and the environment decides the rest. The window and its
+ * The same boot, without the first-run import and the crash report: the
+ * game's files come from RECOMP_GAME_DIR or a "game" folder. The window and its
  * event loop own the main thread (xbox_HostWindowMain), the game a thread of
  * its own.
  */
@@ -36,6 +35,11 @@ extern void xbox_PathSetIntroMovies(const char *names);
 extern void xbox_PathSetSkipIntros(int on);
 extern void xbox_OhciInit(void);
 extern void dr_gameplay_init(void);
+extern void xbox_FramebufferOffer60(void);
+extern void xbox_FramebufferSettingsLoad(void);
+extern void xbox_LauncherVersion(const char *version);
+extern void xbox_LauncherRun(const char *version);
+extern int  xbox_FramebufferWindowGpu(void);
 
 static char s_game_dir[4096];
 static void *s_xbe;
@@ -44,7 +48,7 @@ extern struct MCPXAPUState *g_apu_state;
 
 static void default_env(void)
 {
-    /* main.c's dr_default_env, and Vulkan, the only GPU back end here. */
+    /* main.c's dr_default_env. */
     static const char *const defaults[][2] = {
         { "RECOMP_GDLOCK", "1" },       { "RECOMP_VBLANK", "1" },
         { "RECOMP_AC97_READY", "1" },   { "RECOMP_HEAP_RECLAIM", "1" },
@@ -52,7 +56,6 @@ static void default_env(void)
         { "RECOMP_USB_NDP", "4" },      { "RECOMP_USB_PORT", "2" },
         { "RECOMP_KEYBOARD", "1" },     { "RECOMP_PB_EXEC", "1" },
         { "RECOMP_FB_WINDOW", "1" },    { "RECOMP_PRESENT_ON_CLEAR", "1" },
-        { "RECOMP_PB_BACKEND", "vulkan" },
         /* Holds the whole 4 GB guest window; without it another mapping
          * can take the contiguous window and the start fails. */
         { "RECOMP_EXT_VMA", "1" },
@@ -97,8 +100,24 @@ static int read_file(const char *path)
     return s_xbe_size == (size_t)n && n > 0;
 }
 
+/* The title card, then the renderer its settings chose, as in main.c. */
+static void launcher(void)
+{
+    const char *e = getenv("RECOMP_LAUNCHER");
+    xbox_LauncherVersion(DR_VERSION);
+    if (!(e && *e == '0'))
+        xbox_LauncherRun(DR_VERSION);
+    /* DR_PB_BACKEND_SET, as in main.c: set here rather than by you, so a copy
+     * started by "Restart now" reads the settings again. */
+    if (!getenv("RECOMP_PB_BACKEND")) {
+        setenv("RECOMP_PB_BACKEND", xbox_FramebufferWindowGpu() ? "vulkan" : "cpu", 1);
+        setenv("DR_PB_BACKEND_SET", "1", 1);
+    }
+}
+
 static int guest_main(void)
 {
+    launcher();
     printf("Initializing Xbox memory layout...\n");
     if (!xbox_MemoryLayoutInit(s_xbe, s_xbe_size)) {
         fprintf(stderr, "Failed to initialize the Xbox memory layout\n");
@@ -149,13 +168,19 @@ int main(int argc, char **argv)
         return 1;
     }
     default_env();
+    setenv("RECOMP_GAME_DIR", s_game_dir, 1);     /* for a restart */
+    if (getenv("DR_PB_BACKEND_SET")) {
+        unsetenv("RECOMP_PB_BACKEND");
+        unsetenv("DR_PB_BACKEND_SET");
+    }
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     xbox_PathSetIntroMovies("ubi.wmv;southend.wmv;bdaintro.wmv;bdaintro2.wmv");
-    xbox_PathSetSkipIntros(getenv("RECOMP_SKIP_INTROS") != NULL);
+    xbox_FramebufferOffer60();
     dr_gameplay_init();
+    xbox_FramebufferSettingsLoad();
     return xbox_HostWindowMain(guest_main);
 }
