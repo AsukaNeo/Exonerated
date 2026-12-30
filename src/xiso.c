@@ -90,7 +90,8 @@ void dr_xiso_close(DrXiso *x)
 
 /* One directory's entries. They form a binary tree, but each sector also
  * holds them back to back, so a linear walk with a resync per sector reads
- * all of them and a bad tree link cannot silently drop a subtree. */
+ * all of them and a bad tree link cannot silently drop a subtree. NULL with
+ * a count of -1 if the listing can't be read, so that can't either. */
 static Entry *read_dir(DrXiso *x, uint32_t sector, uint32_t size, int *count)
 {
     uint8_t *data;
@@ -99,11 +100,12 @@ static Entry *read_dir(DrXiso *x, uint32_t sector, uint32_t size, int *count)
     uint32_t sb;
 
     *count = 0;
-    if (!size || size > (64u << 20))
+    if (!size)
         return NULL;
-    data = (uint8_t *)malloc(size);
+    data = size > (64u << 20) ? NULL : (uint8_t *)malloc(size);
     if (!data || !read_at(x, x->base + (uint64_t)sector * SECTOR, data, size)) {
         free(data);
+        *count = -1;
         return NULL;
     }
     for (sb = 0; sb < size; sb += SECTOR) {
@@ -256,6 +258,11 @@ static int extract_dir(Walk *w, uint32_t sector, uint32_t size, const char *dest
     }
     CreateDirectoryA(dest, NULL);
     es = read_dir(w->x, sector, size, &n);
+    if (n < 0) {
+        snprintf(w->err, w->errn, "The disc image ends early or could not be read "
+                 "(at the folder %s). It may be damaged.", dest);
+        return 0;
+    }
     for (i = 0; ok && i < n; i++) {
         char path[MAX_PATH];
         if (!safe_name(es[i].name))
