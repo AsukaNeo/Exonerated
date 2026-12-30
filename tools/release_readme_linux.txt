@@ -2,16 +2,17 @@ EXONERATED {version} for Linux
 A recompilation of Deathrow for the original Xbox, running natively on Linux.
 https://github.com/AsukaNeo/Exonerated
 
-This is the first Linux version, so expect a rough edge or two. Report problems
-at https://github.com/AsukaNeo/Exonerated/issues (describe what happened, name
-your distribution and graphics card, and never attach game files).
+This is the first Linux version. It has been tested on Ubuntu 24.04 with a
+software Vulkan driver, not yet on a real graphics card. Please tell us how it
+runs at https://github.com/AsukaNeo/Exonerated/issues: your distribution, your
+graphics card, and what happened. Attach xbox_kernel.log, never game files.
 
 WHAT YOU NEED
   - Your own copy of Deathrow for the original Xbox, North American release
     (version 3): its disc image (.iso), or its files (default.xbe and the
     data folder). Nothing from the game is included in this download.
-  - A 64-bit PC with Ubuntu 22.04, Debian 12, Fedora 36 or anything newer
-    (glibc 2.35), and a graphics card with a Vulkan driver.
+  - A 64-bit PC with a Vulkan graphics driver, and Ubuntu 22.04, Debian 12,
+    Fedora 36 or newer (glibc 2.35). Only Ubuntu 24.04 has been tried so far.
 
 FIRST START
   1. Unpack this folder anywhere you like:

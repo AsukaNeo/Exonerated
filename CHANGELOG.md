@@ -27,6 +27,10 @@ page has the zips.
 - Keys pressed quickly in the menus are no longer lost.
 - **The title card always shows.** An Enter or A still held from starting the
   game no longer presses Play before you've seen it.
+- **A damaged disc image is refused** during setup, instead of installing a game
+  with files missing.
+- **Linux (test).** A native Linux download with the Vulkan renderer. No
+  RetroArch shaders or built-in updates there yet.
 
 ## 1.3.0 (2026-12-28)
 
