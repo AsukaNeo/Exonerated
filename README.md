@@ -30,9 +30,8 @@
 </p>
 
 > [!NOTE]
-> Version 1.2. Full matches play from start to finish and Conquest works. A few
-> small graphics glitches remain. If you hit something, please
-> [open an issue](https://github.com/AsukaNeo/Exonerated/issues/new/choose).
+> The first Linux and Steam Deck release! If you test it, please let me know your
+> results: [open an issue](https://github.com/AsukaNeo/Exonerated/issues/new/choose).
 
 ## About
 
