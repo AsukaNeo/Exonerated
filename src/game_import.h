@@ -19,4 +19,10 @@ void dr_game_import_remembered(const char *exe_dir, char *dir, size_t n);
  * player gave up. Every problem is explained in a message box. */
 int dr_game_import(const char *exe_dir, const char *from, char *game_dir, size_t n);
 
+#ifndef _WIN32
+/* The path of `name` in `dir`, whatever its case there (a copied disc may
+ * have DEFAULT.XBE). 0 if it has none. */
+int dr_find_in(const char *dir, const char *name, char *out, size_t n);
+#endif
+
 #endif /* DR_GAME_IMPORT_H */

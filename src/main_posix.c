@@ -1,10 +1,10 @@
 /*
  * main_posix.c - Exonerated's start on Linux (main.c is the Windows one).
  *
- * The same boot, without the first-run import and the crash report: the
- * game's files come from RECOMP_GAME_DIR or a "game" folder. The window and its
- * event loop own the main thread (xbox_HostWindowMain), the game a thread of
- * its own.
+ * The same boot, without the crash report. The game's files come from
+ * RECOMP_GAME_DIR, a folder chosen before or a "game" folder; with none of
+ * them the player is asked (game_import.c). The window and its event loop own
+ * the main thread (xbox_HostWindowMain), the game a thread of its own.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE                       /* REG_RIP */
@@ -22,6 +22,8 @@
 #include "recomp_types.h"
 #include <xbox/xboxrecomp.h>
 #include "game_check.h"
+#include "game_import.h"
+#include "fb_setup.h"
 
 #define DR_ENTRY_POINT 0x0018E88A
 
@@ -146,25 +148,116 @@ static int guest_main(void)
     return 0;
 }
 
+/* Where Exonerated keeps the unpacked game and its settings: the program's
+ * own folder, as on Windows, or ~/.local/share/exonerated where that is read
+ * only (an AppImage, /usr). */
+static void home_dir(char *out, size_t n)
+{
+    const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+    char *p;
+    ssize_t k = readlink("/proc/self/exe", out, n - 1);
+    if (k > 0) {
+        out[k] = 0;
+        if ((p = strrchr(out, '/')) != NULL)
+            *p = 0;
+        if (access(out, W_OK) == 0)
+            return;
+    }
+    if (xdg && *xdg == '/')
+        snprintf(out, n, "%s/exonerated", xdg);
+    else
+        snprintf(out, n, "%s/.local/share/exonerated", home && *home ? home : ".");
+    for (p = out + 1; (p = strchr(p, '/')) != NULL; p++) {
+        *p = 0;
+        mkdir(out, 0755);
+        *p = '/';
+    }
+    mkdir(out, 0755);
+}
+
+/* dir, if it holds the game: s_game_dir, and its default.xbe in xbe. */
+static int try_game_dir(const char *dir, char *xbe, size_t n)
+{
+    char *real;
+    if (!dir || !*dir || !dr_find_in(dir, "default.xbe", xbe, n))
+        return 0;
+    real = realpath(dir, NULL);
+    snprintf(s_game_dir, sizeof s_game_dir, "%s", real ? real : dir);
+    free(real);
+    return 1;
+}
+
+/* As main.c: a disc image, default.xbe or folder given to the program is set
+ * up first; then the places it may be in; then the player is asked. */
+static int find_game(const char *home, const char *arg, char *xbe, size_t n)
+{
+    char dir[4096], file[4096 + 16];
+    struct stat st;
+    if (arg && *arg) {
+        snprintf(file, sizeof file, "%s", arg);
+        if (stat(arg, &st) != 0)
+            fprintf(stderr, "[BOOT] %s: %s\n", arg, strerror(errno));
+        else if ((!S_ISDIR(st.st_mode) || dr_find_in(arg, "default.xbe", file, sizeof file))
+                 && dr_game_import(home, file, dir, sizeof dir) && try_game_dir(dir, xbe, n))
+            return 1;
+    }
+    if (try_game_dir(getenv("RECOMP_GAME_DIR"), xbe, n))
+        return 1;
+    dr_game_import_remembered(home, dir, sizeof dir);
+    if (try_game_dir(dir, xbe, n))
+        return 1;
+    snprintf(dir, sizeof dir, "%s/game", home);
+    if (try_game_dir(dir, xbe, n) || try_game_dir("game", xbe, n))
+        return 1;
+    if (dr_game_import(home, NULL, dir, sizeof dir) && try_game_dir(dir, xbe, n)) {
+        xbox_SetupClose();
+        return 1;
+    }
+    xbox_SetupClose();
+    return 0;
+}
+
+/* A last word before giving up, on screen and in the log. */
+static void give_up(const char *msg)
+{
+    fprintf(stderr, "[BOOT] %s\n", msg);
+    if (xbox_SetupOpen())
+        xbox_SetupMessage("Exonerated can't start", msg, "Exit", NULL);
+    xbox_SetupClose();
+}
+
 int main(int argc, char **argv)
 {
     struct sigaction sa;
-    char path[4200], found[41];
-    const char *dir = argc > 1 ? argv[1] : getenv("RECOMP_GAME_DIR");
+    char path[4200], home[4096], found[41], msg[4096 + 512];
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    snprintf(s_game_dir, sizeof s_game_dir, "%s", dir && *dir ? dir : "game");
-    snprintf(path, sizeof path, "%s/default.xbe", s_game_dir);
+    home_dir(home, sizeof home);
+    if (!getenv("RECOMP_INI")) {            /* one in the working directory, or home's */
+        char *cwd = access("exonerated.ini", F_OK) == 0 ? getcwd(NULL, 0) : NULL;
+        snprintf(path, sizeof path, "%s/exonerated.ini", cwd ? cwd : home);
+        free(cwd);
+        setenv("RECOMP_INI", path, 1);
+    }
+    if (!find_game(home, argc > 1 ? argv[1] : NULL, path, sizeof path)) {
+        fprintf(stderr, "[BOOT] no game was chosen\n");
+        return 1;
+    }
+    fprintf(stderr, "[BOOT] game files: %s\n", s_game_dir);
     if (!read_file(path)) {
-        fprintf(stderr, "Exonerated needs your own copy of Deathrow (original Xbox, North American"
-                        " release).\nPut its files in a folder named 'game', or set RECOMP_GAME_DIR."
-                        "\n%s: %s\n", path, strerror(errno));
+        snprintf(msg, sizeof msg, "The game's default.xbe could not be read.\n\n%s\n%s", path, strerror(errno));
+        give_up(msg);
         return 1;
     }
     if (!dr_game_check(s_xbe, s_xbe_size, found)) {
-        fprintf(stderr, "This is not the supported Deathrow release (found %s, expected %s)\n",
-                found, DR_XBE_SHA1);
+        snprintf(msg, sizeof msg,
+                 "This is not the supported Deathrow release.\n\n"
+                 "Exonerated runs only on your own copy of Deathrow for the original Xbox, North American "
+                 "release (version 3). No game files are included with it.\n\n"
+                 "Found: %s\nExpected: %s\n\nGame folder: %s",
+                 found[0] ? found : "(could not be read)", DR_XBE_SHA1, s_game_dir);
+        give_up(msg);
         return 1;
     }
     default_env();

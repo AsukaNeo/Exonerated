@@ -25687,7 +25687,7 @@ index 0000000..f7b9e92
 +
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..07bddd5 100644
+index cee70c0..deb775d 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,118 @@
@@ -31601,13 +31601,14 @@ index cee70c0..07bddd5 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +5643,84 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +5643,85 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
 -#endif /* _WIN32: POSIX hosts get the SDL2 window in fb_present_sdl.c */
 +#else
 +#include "fb_present_sdl.c"
++#include "posix/fb_setup.inl"
 +#endif
 +
 +/* The release's version for the About page, for a start without the title
@@ -32692,6 +32693,53 @@ index b9b8c3e..73e9a8c 100644
  }
 -
 -#endif /* !_WIN32 */
+diff --git a/src/video/fb_setup.h b/src/video/fb_setup.h
+new file mode 100644
+index 0000000..adead8c
+--- /dev/null
++++ b/src/video/fb_setup.h
+@@ -0,0 +1,41 @@
++/* fb_setup.h - screens for a title's first run on POSIX hosts, before its
++ * game is there: a message with one or two answers, a file browser and a
++ * progress bar, in the menus' look and with their keyboard, mouse and pad
++ * controls. (On Windows a title uses message boxes and the file dialog.)
++ *
++ * They need no desktop component, so they work where none is installed and
++ * in a console-style session. Call them from the main thread, before
++ * xbox_HostWindowMain. A file dropped on the window counts as chosen. */
++#ifndef FB_SETUP_H
++#define FB_SETUP_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Opens the window. 0 without a display: the title then talks on stderr. */
++int  xbox_SetupOpen(void);
++void xbox_SetupClose(void);
++
++/* Shows text (lines split by \n) under heading. 1 for ok or a dropped file,
++ * 0 for cancel (NULL: only ok) or once the window is closed. */
++int  xbox_SetupMessage(const char *heading, const char *text, const char *ok, const char *cancel);
++
++/* Lets the player choose a file. match is a list ended by NULL: ".iso" shows
++ * the files that end so, "default.xbe" those of that name, whatever their
++ * case. help is shown beside the list. 1 with the path, 0 when cancelled. */
++int  xbox_SetupPickFile(const char *heading, const char *help, const char *const *match,
++                        char *path, size_t n);
++
++/* Shows how far a long job is; call it often. Non-zero once the player wants
++ * to stop, after the question stop. */
++int  xbox_SetupProgress(const char *heading, const char *text, const char *stop,
++                        uint64_t done, uint64_t total);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
 diff --git a/src/video/fb_shader.c b/src/video/fb_shader.c
 new file mode 100644
 index 0000000..4ef8df7
@@ -40538,10 +40586,10 @@ index 0000000..3cf18d2
 +}
 diff --git a/src/video/posix/fb_gdi.c b/src/video/posix/fb_gdi.c
 new file mode 100644
-index 0000000..8b419f6
+index 0000000..661f657
 --- /dev/null
 +++ b/src/video/posix/fb_gdi.c
-@@ -0,0 +1,1017 @@
+@@ -0,0 +1,1038 @@
 +/*
 + * fb_gdi.c - the drawing the settings menu asks of GDI and GDI+, in software:
 + * anti-aliased shapes, TrueType text, scaled pictures and PNG reading, into a
@@ -40953,6 +41001,25 @@ index 0000000..8b419f6
 +    }
 +}
 +
++/* The character at s, of n bytes, and how many it takes. A file name (the
++ * setup screens) is UTF-8; what is not valid UTF-8 is the menus' own text. */
++static unsigned next_char(const char *s, int n, int *used)
++{
++    const unsigned char *u = (const unsigned char *)s;
++    int k = u[0] >= 0xF0 && u[0] < 0xF5 ? 4 : u[0] >= 0xE0 && u[0] < 0xF0 ? 3 : u[0] >= 0xC2 && u[0] < 0xE0 ? 2 : 1, i;
++    unsigned c = u[0] & (0x7Fu >> k);
++    *used = 1;
++    if (k == 1 || k > n)
++        return unicode(u[0]);
++    for (i = 1; i < k; i++) {
++        if ((u[i] & 0xC0) != 0x80)
++            return unicode(u[0]);
++        c = c << 6 | (u[i] & 0x3F);
++    }
++    *used = k;
++    return c;
++}
++
 +static int glyph_of(const Face *f, unsigned ch)
 +{
 +    size_t t = f->cmap4;
@@ -41149,12 +41216,12 @@ index 0000000..8b419f6
 +{
 +    const Face *f = face_get(t->bold);
 +    float w = 0, k;
-+    int i;
++    int i, u;
 +    if (!f)
 +        return 0;
 +    k = (float)t->px * kSize * kNarrow / (float)f->upem;
-+    for (i = 0; i < n; i++)
-+        w += advance_of(f, glyph_of(f, unicode((unsigned char)s[i]))) * k;
++    for (i = 0; i < n; i += u)
++        w += advance_of(f, glyph_of(f, next_char(s + i, n - i, &u))) * k;
 +    return w;
 +}
 +
@@ -41164,15 +41231,15 @@ index 0000000..8b419f6
 +    const Font *t = dc_font(d);
 +    const Face *f = face_get(t->bold);
 +    Place p;
-+    int i;
++    int i, u;
 +    if (!f)
 +        return;
 +    p.d = (float)t->px * kSize / (float)f->upem;
 +    p.a = p.d * kNarrow;
 +    p.c = t->italic ? p.d * 0.21f : 0;          /* 12 degrees, the title card's slant */
 +    p.oy = baseline;
-+    for (i = 0; i < n; i++) {
-+        int g = glyph_of(f, unicode((unsigned char)s[i]));
++    for (i = 0; i < n; i += u) {
++        int g = glyph_of(f, next_char(s + i, n - i, &u));
 +        p.ox = x;
 +        glyph_outline(f, g, &p, same, 0);
 +        x += advance_of(f, g) * p.a;
@@ -41238,6 +41305,8 @@ index 0000000..8b419f6
 +    if ((format & DT_END_ELLIPSIS) && tw > w) {
 +        int k = n < (int)sizeof cut - 4 ? n : (int)sizeof cut - 4;
 +        do {
++            while (k > 1 && ((unsigned char)s[k] & 0xC0) == 0x80)
++                k--;                            /* not inside a character */
 +            memcpy(cut, s, (size_t)k);
 +            memcpy(cut + k, "...", 4);
 +        } while (text_width(t, cut, k + 3) > w && k-- > 1);
@@ -41809,6 +41878,921 @@ index 0000000..9c9c38f
 +    if (SDL_OpenURL(url) == 0)
 +        return 33;
 +    fprintf(stderr, "  [FBWIN] cannot open %s: %s\n", url, SDL_GetError());
++    return 0;
++}
+diff --git a/src/video/posix/fb_setup.inl b/src/video/posix/fb_setup.inl
+new file mode 100644
+index 0000000..9448534
+--- /dev/null
++++ b/src/video/posix/fb_setup.inl
+@@ -0,0 +1,909 @@
++/* fb_setup.inl - fb_setup.h's screens. Included by fb_present.c after
++ * fb_present_sdl.c: they draw with the menus' theme, art and helpers into the
++ * menus' image, and show it with an SDL renderer of their own. */
++#include "fb_setup.h"
++#include <dirent.h>
++#include <sys/stat.h>
++
++#define SU_PATH   4096
++#define SU_PLACES 7
++
++enum { SU_NONE, SU_UP, SU_DOWN, SU_LEFT, SU_RIGHT, SU_OK, SU_BACK, SU_PREV, SU_NEXT, SU_PGUP, SU_PGDN,
++       SU_HOME, SU_END, SU_PARENT, SU_HOVER, SU_CLICK, SU_WHEEL_UP, SU_WHEEL_DOWN, SU_DROP };
++
++static struct {
++    SDL_Window   *win;
++    SDL_Renderer *ren;
++    int      closed;            /* its close button: no more questions */
++    int      dirty;
++    int      mx, my;            /* the mouse, in pixels */
++    int      held, stick;       /* the pad direction held, the stick's, and when it repeats */
++    Uint32   again;
++    char     drop[SU_PATH];     /* a file dropped on the window */
++    RECT     hit[64], tab[SU_PLACES], back;
++    int      nhit, ntab;
++    int      fh, bar;           /* text height and accent line, from the window's size */
++    RECT     body, side, foot;
++    HFONT    font, big, small, head;
++    HGDIOBJ  before;
++} s_su;
++
++/* ---- the window ---- */
++
++int xbox_SetupOpen(void)
++{
++    SDL_Rect area;
++    int w = 1024, h = 640, i;
++    if (s_su.win)
++        return 1;
++    if (s_su.closed)
++        return 0;
++    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++    if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
++        fprintf(stderr, "  [SETUP] no window: %s\n", SDL_GetError());
++        return 0;
++    }
++    if (SDL_GetDisplayUsableBounds(0, &area) == 0 && area.h > 0) {
++        h = area.h * 6 / 10;
++        w = h * 16 / 10;
++        if (w > area.w * 9 / 10) {
++            w = area.w * 9 / 10;
++            h = w * 10 / 16;
++        }
++    }
++    s_su.win = SDL_CreateWindow(RECOMP_APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
++                                SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
++    if (s_su.win) {
++        s_su.ren = SDL_CreateRenderer(s_su.win, -1, SDL_RENDERER_PRESENTVSYNC);
++        if (!s_su.ren)
++            s_su.ren = SDL_CreateRenderer(s_su.win, -1, SDL_RENDERER_SOFTWARE);
++    }
++    if (!s_su.ren) {
++        fprintf(stderr, "  [SETUP] no window: %s\n", SDL_GetError());
++        if (s_su.win)
++            SDL_DestroyWindow(s_su.win);
++        s_su.win = NULL;
++        SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
++        return 0;
++    }
++    for (i = 0; i < SDL_NumJoysticks(); i++)
++        if (SDL_IsGameController(i))
++            SDL_GameControllerOpen(i);
++    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
++    s_su.dirty = 1;
++    return 1;
++}
++
++void xbox_SetupClose(void)
++{
++    if (!s_su.win)
++        return;
++    SDL_DestroyRenderer(s_su.ren);
++    SDL_DestroyWindow(s_su.win);
++    s_su.ren = NULL;
++    s_su.win = NULL;
++    SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
++    s_ov.dirty = 1;             /* the menus' image was drawn over */
++}
++
++/* ---- input ---- */
++
++static int su_hit(const RECT *r)
++{
++    return s_su.mx >= r->left && s_su.mx < r->right && s_su.my >= r->top && s_su.my < r->bottom;
++}
++
++/* The row the mouse is on, or -1. */
++static int su_row(void)
++{
++    int i;
++    for (i = 0; i < s_su.nhit; i++)
++        if (su_hit(&s_su.hit[i]))
++            return i;
++    return -1;
++}
++
++static void su_mouse(int x, int y)
++{
++    int ww, wh, pw, ph;
++    SDL_GetWindowSize(s_su.win, &ww, &wh);
++    SDL_GetRendererOutputSize(s_su.ren, &pw, &ph);
++    s_su.mx = ww > 0 ? x * pw / ww : x;
++    s_su.my = wh > 0 ? y * ph / wh : y;
++}
++
++static void su_prompts(int pad)
++{
++    if (s_ov.pad_prompts != pad)
++        s_su.dirty = 1;
++    ov_prompts(pad);
++}
++
++static int su_event(const SDL_Event *ev)
++{
++    int act = SU_NONE;
++    switch (ev->type) {
++    case SDL_QUIT:
++        s_su.closed = 1;
++        break;
++    case SDL_WINDOWEVENT:
++        if (ev->window.event == SDL_WINDOWEVENT_CLOSE)
++            s_su.closed = 1;
++        else if (ev->window.event == SDL_WINDOWEVENT_EXPOSED || ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
++            s_su.dirty = 1;
++        break;
++    case SDL_KEYDOWN:
++        switch (ev->key.keysym.sym) {
++        case SDLK_UP:       act = SU_UP; break;
++        case SDLK_DOWN:     act = SU_DOWN; break;
++        case SDLK_LEFT:     act = SU_LEFT; break;
++        case SDLK_RIGHT:    act = SU_RIGHT; break;
++        case SDLK_PAGEUP:   act = SU_PGUP; break;
++        case SDLK_PAGEDOWN: act = SU_PGDN; break;
++        case SDLK_HOME:     act = SU_HOME; break;
++        case SDLK_END:      act = SU_END; break;
++        case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
++                            act = ev->key.repeat ? SU_NONE : SU_OK; break;
++        case SDLK_ESCAPE:   act = ev->key.repeat ? SU_NONE : SU_BACK; break;
++        case SDLK_BACKSPACE: act = ev->key.repeat ? SU_NONE : SU_PARENT; break;
++        case SDLK_q:        act = SU_PREV; break;
++        case SDLK_e:        act = SU_NEXT; break;
++        case SDLK_TAB:      act = ev->key.keysym.mod & KMOD_SHIFT ? SU_PREV : SU_NEXT; break;
++        default: break;
++        }
++        if (act)
++            su_prompts(0);
++        break;
++    case SDL_MOUSEMOTION:
++        su_mouse(ev->motion.x, ev->motion.y);
++        act = SU_HOVER;
++        break;
++    case SDL_MOUSEBUTTONDOWN:
++        su_mouse(ev->button.x, ev->button.y);
++        su_prompts(0);
++        act = ev->button.button == SDL_BUTTON_LEFT ? SU_CLICK : SU_NONE;
++        break;
++    case SDL_MOUSEWHEEL:
++        act = ev->wheel.y > 0 ? SU_WHEEL_UP : ev->wheel.y < 0 ? SU_WHEEL_DOWN : SU_NONE;
++        break;
++    case SDL_CONTROLLERDEVICEADDED:
++        SDL_GameControllerOpen(ev->cdevice.which);
++        break;
++    case SDL_CONTROLLERBUTTONDOWN:
++        switch (ev->cbutton.button) {
++        case SDL_CONTROLLER_BUTTON_DPAD_UP:    act = SU_UP; break;
++        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  act = SU_DOWN; break;
++        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  act = SU_LEFT; break;
++        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: act = SU_RIGHT; break;
++        case SDL_CONTROLLER_BUTTON_A:
++        case SDL_CONTROLLER_BUTTON_START:      act = SU_OK; break;
++        case SDL_CONTROLLER_BUTTON_B:          act = SU_BACK; break;
++        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  act = SU_PREV; break;
++        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: act = SU_NEXT; break;
++        default: break;
++        }
++        if (act)
++            su_prompts(1);
++        if (act >= SU_UP && act <= SU_DOWN) {
++            s_su.held = act;
++            s_su.again = SDL_GetTicks() + 400;
++        }
++        break;
++    case SDL_CONTROLLERBUTTONUP:
++        if (ev->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || ev->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)
++            s_su.held = 0;
++        break;
++    case SDL_CONTROLLERAXISMOTION:
++        if (ev->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
++            int dir = ev->caxis.value < -16000 ? SU_UP : ev->caxis.value > 16000 ? SU_DOWN : 0;
++            if (dir != s_su.stick && (dir || abs(ev->caxis.value) < 12000)) {
++                s_su.stick = s_su.held = act = dir;
++                s_su.again = SDL_GetTicks() + 400;
++                if (dir)
++                    su_prompts(1);
++            }
++        }
++        break;
++    case SDL_DROPFILE:
++        if (ev->drop.file) {
++            snprintf(s_su.drop, sizeof s_su.drop, "%s", ev->drop.file);
++            SDL_free(ev->drop.file);
++            act = SU_DROP;
++        }
++        break;
++    }
++    return act;
++}
++
++/* The next thing the player did, waiting up to ms for it. */
++static int su_wait(int ms)
++{
++    SDL_Event ev;
++    int act;
++    while (SDL_WaitEventTimeout(&ev, ms)) {
++        act = su_event(&ev);
++        if (act || s_su.closed || s_su.dirty)
++            return act;
++    }
++    if (s_su.held && SDL_TICKS_PASSED(SDL_GetTicks(), s_su.again)) {
++        s_su.again = SDL_GetTicks() + 120;
++        return s_su.held;
++    }
++    return SU_NONE;
++}
++
++/* ---- drawing ---- */
++
++/* An image of the window's size, and the panel: accent line, body on the
++ * left, the logo's column on the right, footer. 0 if there is none. */
++static int su_begin(void)
++{
++    RECT all, p, r;
++    int w, h;
++    SDL_GetRendererOutputSize(s_su.ren, &w, &h);
++    if (w < 1 || h < 1)
++        return 0;
++    if (!s_ov.dc || s_ov.w != w || s_ov.h != h) {
++        BITMAPINFO bi;
++        if (s_ov.dc) {
++            SelectObject(s_ov.dc, s_ov.old);
++            DeleteObject(s_ov.bmp);
++            DeleteDC(s_ov.dc);
++            s_ov.dc = NULL;
++        }
++        memset(&bi, 0, sizeof bi);
++        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
++        bi.bmiHeader.biWidth = w;
++        bi.bmiHeader.biHeight = -h;
++        bi.bmiHeader.biPlanes = 1;
++        bi.bmiHeader.biBitCount = 32;
++        bi.bmiHeader.biCompression = BI_RGB;
++        s_ov.bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&s_ov.bits, NULL, 0);
++        if (!s_ov.bmp)
++            return 0;
++        s_ov.dc = CreateCompatibleDC(NULL);
++        s_ov.old = (HBITMAP)SelectObject(s_ov.dc, s_ov.bmp);
++        s_ov.w = w;
++        s_ov.h = h;
++    }
++    theme_load();
++    logo_load();
++    s_su.fh = h / 32 < w / 56 ? h / 32 : w / 56;
++    if (s_su.fh < 10)
++        s_su.fh = 10;
++    s_su.bar = s_su.fh / 5 < 2 ? 2 : s_su.fh / 5;
++    s_su.font = ui_font(s_su.fh, FW_NORMAL);
++    s_su.big = ui_font_face(s_th.heading, s_su.fh * 3 / 2, FW_SEMIBOLD);
++    s_su.head = ui_font_face(s_th.heading, s_su.fh * 21 / 20, FW_SEMIBOLD);
++    s_su.small = ui_font(s_su.fh * 7 / 8, FW_NORMAL);
++    s_su.before = SelectObject(s_ov.dc, s_su.font);
++    s_su.nhit = s_su.ntab = 0;
++    SetRectEmpty(&s_su.back);
++
++    SetRect(&all, 0, 0, w, h);
++    ov_fill(&all, RGB(0, 0, 0));
++    SetRect(&p, w * 3 / 100, h * 4 / 100, w * 97 / 100, h * 96 / 100);
++    ov_fill(&p, s_th.panel);
++    SetRect(&r, p.left, p.top, p.right, p.top + s_su.bar);
++    ov_fill(&r, s_th.accent);
++    SetRect(&s_su.foot, p.left, p.bottom - s_su.fh * 2, p.right, p.bottom);
++    SetRect(&s_su.side, p.right - (p.right - p.left) * 32 / 100, p.top + s_su.bar, p.right, s_su.foot.top);
++    SetRect(&s_su.body, p.left, p.top + s_su.bar, s_su.side.left, s_su.foot.top);
++    return 1;
++}
++
++/* The logo's column, below top. */
++static void su_side(int top)
++{
++    int pad = s_su.fh, lh;
++    RECT r;
++    s_su.side.top = top;
++    ov_fill(&s_su.side, s_th.side);
++    if (!s_logo.dc)
++        return;
++    lh = (s_su.side.right - s_su.side.left) / 2;
++    SetRect(&r, s_su.side.left + pad, s_su.side.bottom - pad / 2 - lh, s_su.side.right - pad, s_su.side.bottom - pad / 2);
++    art_draw(&s_logo, &r);
++}
++
++/* Text in r, its lines split by \n and wrapped. Returns the y after it. */
++static int su_para(const char *s, RECT r, COLORREF c)
++{
++    SetTextColor(s_ov.dc, c);
++    while (*s && r.top < r.bottom) {
++        int n = (int)strcspn(s, "\n");
++        if (n)
++            r.top += DrawTextA(s_ov.dc, s, n, &r, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
++        else
++            r.top += s_su.fh * 3 / 4;       /* an empty line */
++        s += n;
++        if (*s)
++            s++;
++    }
++    return r.top;
++}
++
++/* A row as the settings have it; selected, with the accent at its edge. */
++static void su_bar(RECT r, int sel)
++{
++    RECT edge;
++    if (s_su.nhit < (int)(sizeof s_su.hit / sizeof s_su.hit[0]))
++        s_su.hit[s_su.nhit++] = r;
++    if (!sel)
++        return;
++    ov_fill(&r, s_th.select);
++    SetRect(&edge, r.left, r.top, r.left + s_su.bar, r.bottom);
++    ov_fill(&edge, s_th.accent);
++}
++
++static int su_prompt(int x, int btn, const char *what)
++{
++    int y = s_su.foot.top + (s_su.foot.bottom - s_su.foot.top - s_su.fh) / 2;
++    return ui_prompt(s_ov.dc, x, y, s_su.fh, ov_mode(), btn, what, s_th.text, s_th.dim);
++}
++
++static void su_end(void)
++{
++    const char *shot = getenv("RECOMP_MENU_SHOT");      /* as fb_present_sdl.c's: for test runs */
++    SDL_Texture *t;
++    size_t i, n = (size_t)s_ov.w * s_ov.h;
++    FILE *f;
++    ov_line(s_su.foot.left, s_su.foot.right, s_su.foot.top, 1, ov_mix(s_th.dim, s_th.panel, 30));
++    SelectObject(s_ov.dc, s_su.before);
++    DeleteObject(s_su.font);
++    DeleteObject(s_su.big);
++    DeleteObject(s_su.head);
++    DeleteObject(s_su.small);
++    t = SDL_CreateTexture(s_su.ren, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STATIC, s_ov.w, s_ov.h);
++    if (t) {
++        SDL_UpdateTexture(t, NULL, s_ov.bits, s_ov.w * 4);
++        SDL_RenderCopy(s_su.ren, t, NULL, NULL);
++        SDL_RenderPresent(s_su.ren);
++        SDL_DestroyTexture(t);
++    }
++    if (shot && *shot && (f = fopen(shot, "wb")) != NULL) {
++        fprintf(f, "P6\n%d %d\n255\n", s_ov.w, s_ov.h);
++        for (i = 0; i < n; i++) {
++            uint32_t c = s_ov.bits[i];
++            fputc((int)(c >> 16) & 0xFF, f);
++            fputc((int)(c >> 8) & 0xFF, f);
++            fputc((int)c & 0xFF, f);
++        }
++        fclose(f);
++    }
++    s_su.dirty = 0;
++}
++
++/* ---- a message ---- */
++
++static void su_message_draw(const char *heading, const char *text, const char *const *answers, int n, int sel)
++{
++    int pad, row, i, x;
++    char caps[96];
++    RECT r;
++    if (!su_begin())
++        return;
++    pad = s_su.fh;
++    row = s_su.fh * 2;
++    su_side(s_su.side.top);
++    SelectObject(s_ov.dc, s_su.big);
++    SetRect(&r, s_su.body.left + pad, s_su.body.top + pad, s_su.body.right - pad, s_su.body.top + pad * 3);
++    ov_text(th_heading(heading, caps, sizeof caps), r, DT_LEFT | DT_END_ELLIPSIS, RGB(255, 255, 255));
++    SelectObject(s_ov.dc, s_su.font);
++    SetRect(&r, r.left, s_su.body.top + pad * 7 / 2, r.right, s_su.body.bottom - pad - row * n);
++    su_para(text, r, s_th.text);
++    for (i = 0; i < n; i++) {
++        SetRect(&r, s_su.body.left + pad / 2, s_su.body.bottom - pad / 2 - row * (n - i),
++                s_su.body.right - pad / 2, s_su.body.bottom - pad / 2 - row * (n - i - 1));
++        su_bar(r, i == sel);
++        r.left += pad / 2;
++        ov_text(answers[i], r, DT_LEFT | DT_END_ELLIPSIS, i == sel ? RGB(255, 255, 255) : s_th.text);
++    }
++    SelectObject(s_ov.dc, s_su.small);
++    x = su_prompt(s_su.foot.left + pad, UI_BTN_OK, "Select");
++    if (n > 1)
++        su_prompt(x, UI_BTN_UPDOWN, "Move");
++    su_end();
++}
++
++int xbox_SetupMessage(const char *heading, const char *text, const char *ok, const char *cancel)
++{
++    const char *answers[2];
++    int n = cancel ? 2 : 1, sel = 0, k;
++    answers[0] = ok;
++    answers[1] = cancel;
++    if (!s_su.win)
++        return 0;
++    s_su.dirty = 1;
++    while (!s_su.closed) {
++        if (s_su.dirty)
++            su_message_draw(heading, text, answers, n, sel);
++        switch (su_wait(50)) {
++        case SU_UP: case SU_DOWN:
++            sel = (sel + 1) % n;
++            s_su.dirty = 1;
++            break;
++        case SU_OK:
++            return sel == 0;
++        case SU_BACK:
++            return n == 1;
++        case SU_HOVER:
++            if ((k = su_row()) >= 0 && k != sel) {
++                sel = k;
++                s_su.dirty = 1;
++            }
++            break;
++        case SU_CLICK:
++            if ((k = su_row()) >= 0)
++                return k == 0;
++            break;
++        case SU_DROP:
++            return 1;                   /* the browser then takes it */
++        }
++    }
++    return 0;
++}
++
++/* ---- the file browser ---- */
++
++typedef struct { char *name; uint64_t size; int dir; } SuFile;
++
++typedef struct {
++    char    dir[SU_PATH];
++    SuFile *files;
++    int     n, sel, top, rows, denied;
++    char    place[SU_PLACES][SU_PATH], label[SU_PLACES][64];
++    int     nplaces, at;
++} Browser;
++
++static int su_matches(const char *name, const char *const *match)
++{
++    size_t n = strlen(name), k;
++    for (; *match; match++) {
++        k = strlen(*match);
++        if (**match == '.' ? n > k && !strcasecmp(name + n - k, *match) : !strcasecmp(name, *match))
++            return 1;
++    }
++    return 0;
++}
++
++/* "Up one folder", the files that match, then the folders. */
++static int su_order(const void *a, const void *b)
++{
++    const SuFile *x = (const SuFile *)a, *y = (const SuFile *)b;
++    return x->dir != y->dir ? x->dir - y->dir : strcasecmp(x->name, y->name);
++}
++
++static void br_free(Browser *b)
++{
++    int i;
++    for (i = 0; i < b->n; i++)
++        free(b->files[i].name);
++    free(b->files);
++    b->files = NULL;
++    b->n = 0;
++}
++
++static void br_add(Browser *b, const char *name, uint64_t size, int dir)
++{
++    if (!(b->n & 63)) {
++        SuFile *grown = (SuFile *)realloc(b->files, (size_t)(b->n + 64) * sizeof *grown);
++        if (!grown)
++            return;
++        b->files = grown;
++    }
++    b->files[b->n].name = strdup(name);
++    b->files[b->n].size = size;
++    b->files[b->n].dir = dir;
++    if (b->files[b->n].name)
++        b->n++;
++}
++
++/* Shows dir, with from (a name in it) selected, else its first file. */
++static void br_open(Browser *b, const char *dir, const char *from, const char *const *match)
++{
++    char want[SU_PATH], keep[256];
++    struct dirent *e;
++    struct stat st;
++    DIR *d;
++    int i, first;
++    snprintf(want, sizeof want, "%s", dir);         /* dir and from may be b's own */
++    snprintf(keep, sizeof keep, "%s", from ? from : "");
++    snprintf(b->dir, sizeof b->dir, "%s", want);
++    br_free(b);
++    b->sel = b->top = 0;
++    if (strcmp(b->dir, "/"))
++        br_add(b, "..", 0, -1);
++    first = b->n;
++    d = opendir(b->dir);
++    b->denied = !d;
++    while (d && (e = readdir(d)) != NULL) {
++        char path[SU_PATH + 260];
++        if (e->d_name[0] == '.')
++            continue;
++        snprintf(path, sizeof path, "%s/%s", strcmp(b->dir, "/") ? b->dir : "", e->d_name);
++        if (stat(path, &st) != 0)
++            continue;
++        if (S_ISDIR(st.st_mode))
++            br_add(b, e->d_name, 0, 1);
++        else if (S_ISREG(st.st_mode) && su_matches(e->d_name, match))
++            br_add(b, e->d_name, (uint64_t)st.st_size, 0);
++    }
++    if (d)
++        closedir(d);
++    if (b->n > 1)
++        qsort(b->files, (size_t)b->n, sizeof *b->files, su_order);
++    if (b->n > first)
++        b->sel = first;
++    for (i = 0; keep[0] && i < b->n; i++)
++        if (!strcmp(b->files[i].name, keep))
++            b->sel = i;
++    /* the tab: the place that holds this folder, the longest path first */
++    b->at = -1;
++    for (i = 0; i < b->nplaces; i++) {
++        size_t k = strlen(b->place[i]);
++        if ((k == 1 || (!strncmp(b->dir, b->place[i], k) && (!b->dir[k] || b->dir[k] == '/')))
++            && (b->at < 0 || k > strlen(b->place[b->at])))
++            b->at = i;
++    }
++    s_su.dirty = 1;
++}
++
++static void br_parent(Browser *b, const char *const *match)
++{
++    char up[SU_PATH], *slash;
++    if (!strcmp(b->dir, "/"))
++        return;
++    snprintf(up, sizeof up, "%s", b->dir);
++    slash = strrchr(up, '/');
++    if (!slash)
++        return;
++    *slash = 0;
++    br_open(b, slash == up ? "/" : up, slash + 1, match);
++}
++
++static void br_place(Browser *b, const char *path, const char *label)
++{
++    struct stat st;
++    int i;
++    if (b->nplaces == SU_PLACES || !*path || stat(path, &st) != 0 || !S_ISDIR(st.st_mode))
++        return;
++    for (i = 0; i < b->nplaces; i++)
++        if (!strcmp(b->place[i], path))
++            return;
++    snprintf(b->place[b->nplaces], sizeof b->place[0], "%s", path);
++    snprintf(b->label[b->nplaces++], sizeof b->label[0], "%s", label);
++}
++
++/* The tabs: Downloads (by its name in the player's language), Home, the
++ * drives and cards mounted for the player, and the whole computer. */
++static void br_places(Browser *b)
++{
++    const char *home = getenv("HOME"), *cfg = getenv("XDG_CONFIG_HOME");
++    char path[SU_PATH], line[SU_PATH + 256], dl[SU_PATH];
++    FILE *f;
++    if (!home)
++        home = "";
++    snprintf(dl, sizeof dl, "%s/Downloads", home);
++    if (cfg && *cfg)
++        snprintf(path, sizeof path, "%s/user-dirs.dirs", cfg);
++    else
++        snprintf(path, sizeof path, "%s/.config/user-dirs.dirs", home);
++    if ((f = fopen(path, "r")) != NULL) {
++        while (fgets(line, sizeof line, f)) {
++            char *v, *end;
++            if (strncmp(line, "XDG_DOWNLOAD_DIR=\"", 18))
++                continue;
++            v = line + 18;
++            if ((end = strchr(v, '"')) != NULL)
++                *end = 0;
++            if (!strncmp(v, "$HOME", 5))
++                snprintf(dl, sizeof dl, "%s%s", home, v + 5);
++            else if (*v == '/')
++                snprintf(dl, sizeof dl, "%s", v);
++        }
++        fclose(f);
++    }
++    br_place(b, dl, "Downloads");
++    br_place(b, home, "Home");
++    if ((f = fopen("/proc/mounts", "r")) != NULL) {
++        while (b->nplaces < SU_PLACES - 1 && fgets(line, sizeof line, f)) {
++            char *at = strchr(line, ' '), *end, *o;
++            if (!at || !(end = strchr(++at, ' ')))
++                continue;
++            *end = 0;
++            for (o = path; *at && o < path + sizeof path - 1; ) {
++                unsigned c;                 /* a space is \040 there */
++                if (*at == '\\' && sscanf(at + 1, "%3o", &c) == 1) {
++                    *o++ = (char)c;
++                    at += 4;
++                } else {
++                    *o++ = *at++;
++                }
++            }
++            *o = 0;
++            if ((!strncmp(path, "/media/", 7) || !strncmp(path, "/run/media/", 11)
++                 || (!strncmp(path, "/mnt/", 5) && strncmp(path, "/mnt/wsl", 8)))
++                && access(path, R_OK | X_OK) == 0)
++                br_place(b, path, strrchr(path, '/') + 1);
++        }
++        fclose(f);
++    }
++    br_place(b, "/", "Computer");
++}
++
++static void br_draw(Browser *b, const char *heading, const char *help)
++{
++    int pad, row, i, y, x, tab_h, ew, span, wide[SU_PLACES], sum = 0;
++    char caps[96], text[320];
++    RECT r, t;
++    if (!su_begin())
++        return;
++    pad = s_su.fh;
++    row = s_su.fh * 17 / 10;
++
++    /* the places as tabs, as the settings have their categories */
++    tab_h = s_su.fh * 11 / 5;
++    ew = s_su.fh * 3;
++    SetRect(&r, s_su.body.left, s_su.body.top, s_su.side.right, s_su.body.top + tab_h);
++    ov_fill(&r, s_th.side);
++    SelectObject(s_ov.dc, s_su.small);
++    y = r.top + (tab_h - s_su.fh * 11 / 10) / 2;
++    ui_prompt(s_ov.dc, r.left + pad * 3 / 4, y, s_su.fh * 11 / 10, ov_mode(), UI_BTN_LB, "", s_th.text, s_th.dim);
++    ui_prompt(s_ov.dc, r.right - ew + pad * 3 / 4, y, s_su.fh * 11 / 10, ov_mode(), UI_BTN_RB, "", s_th.text, s_th.dim);
++    SelectObject(s_ov.dc, s_su.head);
++    span = r.right - r.left - ew * 2;
++    for (i = 0; i < b->nplaces; i++) {          /* each as wide as its name asks */
++        SIZE sz;
++        const char *name = th_heading(b->label[i], caps, sizeof caps);
++        GetTextExtentPoint32A(s_ov.dc, name, (int)strlen(name), &sz);
++        sum += wide[i] = sz.cx + pad;
++    }
++    for (i = 0, x = r.left + ew; i < b->nplaces; i++) {
++        int w = sum > span ? wide[i] * span / sum : wide[i] + (span - sum) / b->nplaces;
++        SetRect(&t, x, r.top, x + w, r.bottom);
++        x += w;
++        s_su.tab[s_su.ntab++] = t;
++        if (i == b->at) {
++            RECT edge;
++            ov_fill(&t, s_th.select);
++            SetRect(&edge, t.left, t.bottom - s_su.bar, t.right, t.bottom);
++            ov_fill(&edge, s_th.accent);
++        }
++        t.left += pad / 4;
++        t.right -= pad / 4;
++        ov_text(th_heading(b->label[i], caps, sizeof caps), t, DT_CENTER | DT_END_ELLIPSIS,
++                i == b->at ? RGB(255, 255, 255) : s_th.dim);
++    }
++
++    /* what to choose, beside the list */
++    su_side(s_su.body.top + tab_h);
++    SetRect(&r, s_su.side.left + pad, s_su.side.top + pad, s_su.side.right - pad, s_su.side.bottom);
++    SelectObject(s_ov.dc, s_su.head);
++    r.top = su_para(th_heading(heading, caps, sizeof caps), r, RGB(255, 255, 255)) + pad / 2;
++    SelectObject(s_ov.dc, s_su.small);
++    su_para(help, r, s_th.dim);
++
++    /* where this is: a long path loses its start */
++    SetRect(&r, s_su.body.left + pad, s_su.body.top + tab_h + pad / 4, s_su.body.right - pad,
++            s_su.body.top + tab_h + pad / 4 + row);
++    for (i = 0; ; ) {
++        SIZE sz;
++        snprintf(text, sizeof text, "%s%s", i ? "..." : "", b->dir + i);
++        GetTextExtentPoint32A(s_ov.dc, text, (int)strlen(text), &sz);
++        if (sz.cx <= r.right - r.left && strlen(b->dir + i) < sizeof text - 4)
++            break;
++        i++;
++        while (b->dir[i] && b->dir[i] != '/')
++            i++;
++        if (!b->dir[i])
++            break;
++    }
++    ov_text(text, r, DT_LEFT | DT_END_ELLIPSIS, s_th.dim);
++
++    y = r.bottom + pad / 4;
++    b->rows = (s_su.body.bottom - pad / 2 - y) / row;
++    if (b->rows < 1) b->rows = 1;
++    if (b->rows > 60) b->rows = 60;
++    if (b->sel < b->top) b->top = b->sel;
++    if (b->sel >= b->top + b->rows) b->top = b->sel - b->rows + 1;
++    if (b->top > b->n - b->rows) b->top = b->n - b->rows;
++    if (b->top < 0) b->top = 0;
++    SelectObject(s_ov.dc, s_su.font);
++    for (i = b->top; i < b->n && i < b->top + b->rows; i++, y += row) {
++        const SuFile *f = &b->files[i];
++        int sel = i == b->sel;
++        SetRect(&r, s_su.body.left + pad / 2, y, s_su.body.right - pad / 2, y + row);
++        su_bar(r, sel);
++        t = r;
++        t.left += pad / 2;
++        t.right -= pad / 2;
++        if (f->dir == 0) {
++            snprintf(text, sizeof text, f->size >= 1u << 30 ? "%.1f GB" : "%.1f MB",
++                     (double)f->size / (f->size >= 1u << 30 ? 1073741824.0 : 1048576.0));
++            ov_text(text, t, DT_RIGHT, sel ? s_th.hot : s_th.value);
++            t.right -= s_su.fh * 5;
++            ov_text(f->name, t, DT_LEFT | DT_END_ELLIPSIS, RGB(255, 255, 255));
++        } else {
++            ov_text("\x9B", t, DT_RIGHT, sel ? s_th.hot : s_th.dim);
++            t.right -= s_su.fh * 2;
++            ov_text(f->dir < 0 ? "Up one folder" : f->name, t, DT_LEFT | DT_END_ELLIPSIS,
++                    sel ? RGB(255, 255, 255) : s_th.text);
++        }
++    }
++    if (b->denied || b->n <= (strcmp(b->dir, "/") != 0)) {
++        SetRect(&r, s_su.body.left + pad, y + pad / 2, s_su.body.right - pad, y + pad / 2 + row);
++        ov_text(b->denied ? "This folder can't be opened." : "Nothing to choose here.", r, DT_LEFT, s_th.dim);
++    }
++    if (b->n > b->rows) {               /* how far down the list is */
++        int h = b->rows * row, y0 = y - (i - b->top) * row;
++        SetRect(&t, s_su.body.right - s_su.bar, y0 + (int)((long long)h * b->top / b->n), s_su.body.right,
++                y0 + (int)((long long)h * (b->top + b->rows) / b->n));
++        ov_fill(&t, s_th.dim);
++    }
++
++    SelectObject(s_ov.dc, s_su.small);
++    x = su_prompt(s_su.foot.left + pad, UI_BTN_OK, "Open");
++    x = su_prompt(x, UI_BTN_UPDOWN, "Move");
++    i = su_prompt(x, UI_BTN_BACK, "Cancel");
++    SetRect(&s_su.back, x, s_su.foot.top, i, s_su.foot.bottom);
++    su_end();
++}
++
++int xbox_SetupPickFile(const char *heading, const char *help, const char *const *match,
++                       char *path, size_t n)
++{
++    static char last[SU_PATH];          /* a second choice starts where the first was */
++    Browser b;
++    int done = 0, k;
++    if (!s_su.win || !n)
++        return 0;
++    memset(&b, 0, sizeof b);
++    br_places(&b);
++    br_open(&b, last[0] ? last : b.nplaces ? b.place[0] : "/", NULL, match);
++    path[0] = 0;
++    while (!done && !s_su.closed) {
++        int act = SU_NONE;
++        if (s_su.drop[0]) {
++            struct stat st;
++            if (stat(s_su.drop, &st) == 0 && S_ISDIR(st.st_mode)) {
++                br_open(&b, s_su.drop, NULL, match);
++            } else {
++                done = snprintf(path, n, "%s", s_su.drop) < (int)n;
++            }
++            s_su.drop[0] = 0;
++            continue;
++        }
++        if (s_su.dirty)
++            br_draw(&b, heading, help);
++        act = su_wait(50);
++        k = b.sel;
++        switch (act) {
++        case SU_UP:     k = k > 0 ? k - 1 : b.n - 1; break;
++        case SU_DOWN:   k = k + 1 < b.n ? k + 1 : 0; break;
++        case SU_PGUP:   k -= b.rows; break;
++        case SU_PGDN:   k += b.rows; break;
++        case SU_HOME:   k = 0; break;
++        case SU_END:    k = b.n - 1; break;
++        case SU_WHEEL_UP: case SU_WHEEL_DOWN:
++            /* the list moves, and what is selected stays on it */
++            b.top += act == SU_WHEEL_UP ? -3 : 3;
++            if (b.top > b.n - b.rows) b.top = b.n - b.rows;
++            if (b.top < 0) b.top = 0;
++            if (k < b.top) k = b.top;
++            if (k >= b.top + b.rows) k = b.top + b.rows - 1;
++            s_su.dirty = 1;
++            break;
++        case SU_HOVER:
++            if ((k = su_row()) < 0)
++                k = b.sel;
++            else
++                k += b.top;
++            break;
++        case SU_PREV: case SU_NEXT:
++            if (b.nplaces) {
++                k = b.at < 0 ? 0 : (b.at + (act == SU_PREV ? b.nplaces - 1 : 1)) % b.nplaces;
++                br_open(&b, b.place[k], NULL, match);
++            }
++            continue;
++        case SU_PARENT: case SU_LEFT:
++            br_parent(&b, match);
++            continue;
++        case SU_BACK:
++            goto out;
++        case SU_CLICK:
++            for (k = 0; k < s_su.ntab; k++)
++                if (su_hit(&s_su.tab[k]))
++                    break;
++            if (k < s_su.ntab) {
++                br_open(&b, b.place[k], NULL, match);
++                continue;
++            }
++            if (su_hit(&s_su.back))
++                goto out;
++            if ((k = su_row()) < 0) {
++                k = b.sel;
++                break;
++            }
++            k = b.sel = k + b.top;
++            /* fall through */
++        case SU_OK: case SU_RIGHT:
++            if (k < 0 || k >= b.n)
++                break;
++            if (b.files[k].dir < 0) {
++                if (act != SU_RIGHT)
++                    br_parent(&b, match);
++            } else {
++                char to[SU_PATH];
++                int fits = snprintf(to, sizeof to, "%s/%s", strcmp(b.dir, "/") ? b.dir : "", b.files[k].name) < (int)sizeof to;
++                if (b.files[k].dir) {
++                    if (fits)
++                        br_open(&b, to, NULL, match);
++                } else if (act != SU_RIGHT) {
++                    done = fits && snprintf(path, n, "%s", to) < (int)n;
++                }
++            }
++            continue;
++        }
++        if (k > b.n - 1) k = b.n - 1;
++        if (k < 0) k = 0;
++        if (k != b.sel) {
++            b.sel = k;
++            s_su.dirty = 1;
++        }
++    }
++out:
++    snprintf(last, sizeof last, "%s", b.dir);
++    br_free(&b);
++    return done;
++}
++
++/* ---- progress ---- */
++
++int xbox_SetupProgress(const char *heading, const char *text, const char *stop,
++                       uint64_t done, uint64_t total)
++{
++    static int shown = -1;
++    int pct = total ? (int)(done * 100 / total) : 100, ask = 0, act, pad;
++    char num[16], caps[96];
++    RECT r;
++    SDL_Event ev;
++    if (!s_su.win)
++        return 0;
++    while (SDL_PollEvent(&ev)) {
++        act = su_event(&ev);
++        ask |= act == SU_BACK || (act == SU_CLICK && su_hit(&s_su.back));
++    }
++    s_su.drop[0] = 0;
++    if (ask || s_su.closed) {
++        s_su.closed = 0;                /* the close button asks as well */
++        if (xbox_SetupMessage(heading, stop, "Continue", "Stop") == 0)
++            return 1;
++        s_su.dirty = 1;
++    }
++    if (pct == shown && !s_su.dirty)
++        return 0;
++    shown = pct;
++    if (!su_begin())
++        return 0;
++    pad = s_su.fh;
++    su_side(s_su.side.top);
++    SelectObject(s_ov.dc, s_su.big);
++    SetRect(&r, s_su.body.left + pad, s_su.body.top + pad, s_su.body.right - pad, s_su.body.top + pad * 3);
++    ov_text(th_heading(heading, caps, sizeof caps), r, DT_LEFT | DT_END_ELLIPSIS, RGB(255, 255, 255));
++    SelectObject(s_ov.dc, s_su.font);
++    SetRect(&r, r.left, s_su.body.top + pad * 7 / 2, r.right, s_su.body.bottom);
++    r.top = su_para(text, r, s_th.text) + pad * 3 / 2;
++    r.bottom = r.top + pad;
++    ov_fill(&r, ov_mix(s_th.dim, s_th.panel, 35));
++    r.right = r.left + (int)((long long)(r.right - r.left) * pct / 100);
++    ov_fill(&r, s_th.accent);
++    snprintf(num, sizeof num, "%d%%", pct);
++    SetRect(&r, r.left, r.bottom + pad / 2, r.left + pad * 6, r.bottom + pad * 2);
++    ov_text(num, r, DT_LEFT, RGB(255, 255, 255));
++    SelectObject(s_ov.dc, s_su.small);
++    act = su_prompt(s_su.foot.left + pad, UI_BTN_BACK, "Stop");
++    SetRect(&s_su.back, s_su.foot.left, s_su.foot.top, act, s_su.foot.bottom);
++    su_end();
 +    return 0;
 +}
 diff --git a/src/video/posix/windows.h b/src/video/posix/windows.h

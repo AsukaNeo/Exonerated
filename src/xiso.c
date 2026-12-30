@@ -8,12 +8,50 @@
  * size) sits at sector 32 of the game partition. The partition starts at
  * one of a few known offsets, depending on how the image was made.
  */
+#ifdef _WIN32
 #include <windows.h>
+#else
+#define _FILE_OFFSET_BITS 64
+#include <errno.h>
+#include <fcntl.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "xiso.h"
+
+#ifdef _WIN32
+#define SEP "\\"
+#else
+/* The few file calls used here, over POSIX. Errors are errno's. */
+#define SEP "/"
+typedef int HANDLE;
+typedef uint32_t DWORD;
+#define INVALID_HANDLE_VALUE (-1)
+#define MAX_PATH 4096
+#define _stricmp strcasecmp
+#define CloseHandle(f) close(f)
+#define GetLastError() ((unsigned long)errno)
+#define CreateDirectoryA(path, unused) mkdir(path, 0755)
+
+static int write_all(int f, const uint8_t *p, uint32_t n)
+{
+    while (n) {
+        ssize_t k = write(f, p, n);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return 0;
+        p += k;
+        n -= (uint32_t)k;
+    }
+    return 1;
+}
+#endif
 
 #define SECTOR 2048u
 #define ATTR_DIRECTORY 0x10u
@@ -40,12 +78,27 @@ typedef struct {
 
 static int read_at(DrXiso *x, uint64_t off, void *buf, uint32_t n)
 {
+#ifdef _WIN32
     LARGE_INTEGER li;
     DWORD got = 0;
     li.QuadPart = (LONGLONG)off;
     if (!SetFilePointerEx(x->f, li, NULL, FILE_BEGIN))
         return 0;
     return ReadFile(x->f, buf, n, &got, NULL) && got == n;
+#else
+    uint8_t *p = (uint8_t *)buf;
+    while (n) {
+        ssize_t k = pread(x->f, p, n, (off_t)off);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return 0;
+        p += k;
+        off += (uint64_t)k;
+        n -= (uint32_t)k;
+    }
+    return 1;
+#endif
 }
 
 DrXiso *dr_xiso_open(const char *path, char *err, size_t errn)
@@ -58,8 +111,12 @@ DrXiso *dr_xiso_open(const char *path, char *err, size_t errn)
         snprintf(err, errn, "Out of memory.");
         return NULL;
     }
+#ifdef _WIN32
     x->f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                        FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+#else
+    x->f = open(path, O_RDONLY | O_CLOEXEC);
+#endif
     if (x->f == INVALID_HANDLE_VALUE) {
         snprintf(err, errn, "Could not open the file (error %lu).", GetLastError());
         free(x);
@@ -90,7 +147,8 @@ void dr_xiso_close(DrXiso *x)
 
 /* One directory's entries. They form a binary tree, but each sector also
  * holds them back to back, so a linear walk with a resync per sector reads
- * all of them and a bad tree link cannot silently drop a subtree. */
+ * all of them and a bad tree link cannot silently drop a subtree. NULL with
+ * a count of -1 if the listing can't be read, so that can't either. */
 static Entry *read_dir(DrXiso *x, uint32_t sector, uint32_t size, int *count)
 {
     uint8_t *data;
@@ -99,11 +157,12 @@ static Entry *read_dir(DrXiso *x, uint32_t sector, uint32_t size, int *count)
     uint32_t sb;
 
     *count = 0;
-    if (!size || size > (64u << 20))
+    if (!size)
         return NULL;
-    data = (uint8_t *)malloc(size);
+    data = size > (64u << 20) ? NULL : (uint8_t *)malloc(size);
     if (!data || !read_at(x, x->base + (uint64_t)sector * SECTOR, data, size)) {
         free(data);
+        *count = -1;
         return NULL;
     }
     for (sb = 0; sb < size; sb += SECTOR) {
@@ -208,8 +267,12 @@ typedef struct {
 
 static int extract_file(Walk *w, const Entry *e, const char *path)
 {
+#ifdef _WIN32
     HANDLE out = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, NULL);
+#else
+    HANDLE out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
     uint64_t off = w->x->base + (uint64_t)e->sector * SECTOR;
     uint32_t left = e->size;
 
@@ -219,14 +282,20 @@ static int extract_file(Walk *w, const Entry *e, const char *path)
     }
     while (left) {
         uint32_t n = left < (1u << 20) ? left : (1u << 20);
+#ifdef _WIN32
         DWORD wrote = 0;
+#endif
         if (!read_at(w->x, off, w->buf, n)) {
             snprintf(w->err, w->errn, "The disc image ends early or could not be read "
                      "(at %s). It may be damaged.", e->name);
             CloseHandle(out);
             return 0;
         }
+#ifdef _WIN32
         if (!WriteFile(out, w->buf, n, &wrote, NULL) || wrote != n) {
+#else
+        if (!write_all(out, w->buf, n)) {
+#endif
             snprintf(w->err, w->errn, "Could not write %s (error %lu). Is the disk full?",
                      path, GetLastError());
             CloseHandle(out);
@@ -256,11 +325,16 @@ static int extract_dir(Walk *w, uint32_t sector, uint32_t size, const char *dest
     }
     CreateDirectoryA(dest, NULL);
     es = read_dir(w->x, sector, size, &n);
+    if (n < 0) {
+        snprintf(w->err, w->errn, "The disc image ends early or could not be read "
+                 "(at the folder %s). It may be damaged.", dest);
+        return 0;
+    }
     for (i = 0; ok && i < n; i++) {
         char path[MAX_PATH];
         if (!safe_name(es[i].name))
             continue;                               /* never write outside dest */
-        if (snprintf(path, sizeof path, "%s\\%s", dest, es[i].name) >= (int)sizeof path) {
+        if (snprintf(path, sizeof path, "%s" SEP "%s", dest, es[i].name) >= (int)sizeof path) {
             snprintf(w->err, w->errn, "The game folder's path is too long.");
             ok = 0;
             break;
