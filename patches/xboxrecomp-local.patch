@@ -3151,10 +3151,10 @@ index 260fa3f..baf6973 100644
  /* The POSIX SDL presenter owns event pumping while its main-thread window is
   * active, and keeps SDL alive at shutdown while controller handles are open. */
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index 84634eb..c1efbbe 100644
+index 84634eb..9679a38 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
-@@ -1,69 +1,195 @@
+@@ -1,69 +1,199 @@
 -cmake_minimum_required(VERSION 3.20)
 -
 -# Xbox Kernel Replacement Layer
@@ -3258,6 +3258,10 @@ index 84634eb..c1efbbe 100644
 +    nv2a_vsh_interp.c
 +    nv2a_combiner.c
 +)
++
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    list(APPEND KERNEL_SOURCES ../platform/hw_watch_x86_64.c)
++endif()
 +
 +add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
 +
@@ -3420,7 +3424,7 @@ index 84634eb..c1efbbe 100644
 +
 +target_compile_definitions(xbox_kernel PRIVATE $<$<CONFIG:Debug>:_DEBUG>)
 diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
-index 1259d2e..d835623 100644
+index 1259d2e..938d81f 100644
 --- a/src/kernel/kernel.h
 +++ b/src/kernel/kernel.h
 @@ -543,6 +543,16 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count);
@@ -3453,7 +3457,7 @@ index 1259d2e..d835623 100644
  NTSTATUS __stdcall xbox_IoSetIoCompletion(PVOID IoCompletion, PVOID KeyContext, PVOID ApcContext, NTSTATUS IoStatus, ULONG_PTR IoStatusInformation);
  VOID    __stdcall xbox_IoMarkIrpMustComplete(PVOID Irp);
  NTSTATUS __stdcall xbox_IoSynchronousDeviceIoControlRequest(ULONG IoControlCode, PVOID DeviceObject, PVOID InputBuffer, ULONG InputBufferLength, PVOID OutputBuffer, ULONG OutputBufferLength, PULONG ReturnedOutputBufferLength, BOOLEAN InternalDeviceIoControl);
-@@ -1287,6 +1297,28 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...);
+@@ -1287,6 +1297,36 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...);
   * (port 0x80C0) reports. */
  uint32_t xbox_VblankCount(void);
  
@@ -3479,14 +3483,22 @@ index 1259d2e..d835623 100644
 + * that runs title code, before it does. */
 +void xbox_ArmKickTrap(void);
 +
++#if !defined(_WIN32)
++/* Whether this system lets the process watch the GPU's interrupt registers
++ * (perf events, or a helper process: see [si1]). Without it D3D's swap
++ * callback never runs, and a title that waits for one stops: ask before the
++ * game starts, and tell the player. */
++int xbox_SwapIrqAvailable(void);
++#endif
++
  /* cpuid for lifted code (kernel_hal.c): the Xbox's Pentium III. Also declared
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..4c2ed56 100644
+index 2c61727..145ec49 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
-@@ -25,6 +25,18 @@
+@@ -25,6 +25,19 @@
   *   different parameter layouts (pointer vs value), so each needs its own bridge.
   */
  
@@ -3498,6 +3510,7 @@ index 2c61727..4c2ed56 100644
 +#include <unistd.h>
 +#if defined(__linux__)
 +#include <linux/perf_event.h>
++#include "../platform/hw_watch_x86_64.h"
 +#include <linux/hw_breakpoint.h>
 +#include <sys/syscall.h>
 +#endif
@@ -3505,7 +3518,7 @@ index 2c61727..4c2ed56 100644
  #include "kernel.h"
  #include "guest_vmem.h"
  #include "kernel_missing.h"
-@@ -94,8 +106,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
+@@ -94,8 +107,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
          return 0;
      if (end <= mapped)
          return 1;
@@ -3521,7 +3534,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* STATUS_ACCESS_VIOLATION is what NT answers for a user buffer it cannot
-@@ -268,6 +285,38 @@ static void kernel_data_init(void)
+@@ -268,6 +286,38 @@ static void kernel_data_init(void)
          }
      }
  
@@ -3560,7 +3573,7 @@ index 2c61727..4c2ed56 100644
      /* Object-type exports. Each gets a DISTINCT non-zero value rather than 0.
       *
       * They were all zero, which is wrong twice over: a title that null-checks
-@@ -540,6 +589,21 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
+@@ -540,6 +590,21 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
  #define THOBJ_EXIT_STATUS 0x120u
  #define THOBJ_MAX         256
  #define THOBJ_PER_PAGE    (0x1000u / THOBJ_SIZE)
@@ -3582,7 +3595,7 @@ index 2c61727..4c2ed56 100644
  
  static uint32_t s_thobj_va[THOBJ_MAX];     /* 0 = slot never carved */
  static LONG     s_thobj_refs[THOBJ_MAX];   /* 0 = free */
-@@ -603,6 +667,7 @@ static uint32_t thobj_alloc(void)
+@@ -603,6 +668,7 @@ static uint32_t thobj_alloc(void)
          return 0;
      }
      memset(XBOX_TO_NATIVE(va), 0, THOBJ_SIZE);
@@ -3590,7 +3603,7 @@ index 2c61727..4c2ed56 100644
      BRIDGE_MEM8(va + 0) = 6;                      /* Type: ThreadObject */
      BRIDGE_MEM8(va + 2) = (uint8_t)(THOBJ_SIZE / 4);
      BRIDGE_MEM32(va + 8)  = va + 8;               /* WaitListHead, empty */
-@@ -765,6 +830,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
+@@ -765,6 +831,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
       * neither. */
      xbox_DpcMarkGuestThread();
      xbox_GuestThreadPin("guest-worker");
@@ -3598,7 +3611,7 @@ index 2c61727..4c2ed56 100644
      guest_cpu_join();
      bridge_run_thread_inline(fn, ctx1, ctx2);
      guest_cpu_part();
-@@ -815,6 +881,15 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
+@@ -815,6 +882,15 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
      HANDLE th, shadow = NULL;
  
      thobj_ref(obj);
@@ -3614,7 +3627,7 @@ index 2c61727..4c2ed56 100644
      th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
      if (!th) {
          thobj_unref(obj);   /* the thread's own: it never ran */
-@@ -850,6 +925,7 @@ static void bridge_PsCreateSystemThreadEx(void)
+@@ -850,6 +926,7 @@ static void bridge_PsCreateSystemThreadEx(void)
  {
      uint32_t xbox_handle_ptr = STACK_ARG(0);
      uint32_t tls_size        = STACK_ARG(3);
@@ -3622,7 +3635,7 @@ index 2c61727..4c2ed56 100644
      uint32_t start_context1  = STACK_ARG(5);
      uint32_t start_context2  = STACK_ARG(6);
      uint32_t start_routine   = STACK_ARG(9);
-@@ -867,6 +943,17 @@ static void bridge_PsCreateSystemThreadEx(void)
+@@ -867,6 +944,17 @@ static void bridge_PsCreateSystemThreadEx(void)
      if (xbox_handle_ptr) {
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0001;  /* fake handle */
      }
@@ -3640,7 +3653,7 @@ index 2c61727..4c2ed56 100644
  
      /* Call the start routine synchronously through the recomp dispatch.
       * Xbox thread start routines receive two parameters:
-@@ -1013,10 +1100,71 @@ static void bridge_NtClose(void)
+@@ -1013,10 +1101,71 @@ static void bridge_NtClose(void)
   * pages back: MechAssault crashed zeroing a fresh buffer whose pages it had
   * marked PAGE_READONLY before freeing them. The allocator makes the pages
   * writable before it zeroes them; this applies the requested protection. */
@@ -3713,7 +3726,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
-@@ -1173,6 +1321,7 @@ static void bridge_MmFreeContiguousMemory(void)
+@@ -1173,6 +1322,7 @@ static void bridge_MmFreeContiguousMemory(void)
      uint32_t addr = STACK_ARG(0);
      /* Contiguous blocks come from their own arena, not the heap: passing
       * them to xbox_HeapFree found nothing, so none ever came back. */
@@ -3721,7 +3734,7 @@ index 2c61727..4c2ed56 100644
      if (!xbox_ContiguousFree(addr))
          xbox_HeapFree(addr);
      g_eax = 0;
-@@ -1779,6 +1928,113 @@ static void bridge_ExQueryNonVolatileSetting(void)
+@@ -1779,6 +1929,113 @@ static void bridge_ExQueryNonVolatileSetting(void)
      g_eax = (uint32_t)st;
  }
  
@@ -3835,7 +3848,7 @@ index 2c61727..4c2ed56 100644
  /* HalReturnToFirmware(Routine) - the title asking to reboot or quit.
   *
   * It never returns on hardware. Returning here would let the game run on past
-@@ -1875,6 +2131,49 @@ static void bridge_HalReturnToFirmware(void)
+@@ -1875,6 +2132,49 @@ static void bridge_HalReturnToFirmware(void)
                      waited);
      }
  
@@ -3885,7 +3898,7 @@ index 2c61727..4c2ed56 100644
      xbox_HalReturnToFirmware(routine);
  }
  
-@@ -2031,7 +2330,152 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
+@@ -2031,7 +2331,152 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
      return h;
  }
  
@@ -4039,7 +4052,7 @@ index 2c61727..4c2ed56 100644
  static void bridge_KeSetEvent(void)
  {
      uint32_t guest_va = STACK_ARG(0);
-@@ -2053,6 +2497,16 @@ static void bridge_KeSetEvent(void)
+@@ -2053,6 +2498,16 @@ static void bridge_KeSetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -4056,7 +4069,7 @@ index 2c61727..4c2ed56 100644
      if (!h)
          h = bridge_resolve_handle(guest_va);
      if (!h)
-@@ -2064,6 +2518,24 @@ static void bridge_KeSetEvent(void)
+@@ -2064,6 +2519,24 @@ static void bridge_KeSetEvent(void)
  }
  
  /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
@@ -4081,7 +4094,7 @@ index 2c61727..4c2ed56 100644
  static void bridge_KeWaitForSingleObject(void)
  {
      uint32_t object = STACK_ARG(0);
-@@ -2084,11 +2556,19 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2084,11 +2557,19 @@ static void bridge_KeWaitForSingleObject(void)
                  (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
              if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                  BRIDGE_MEM32(object + 4) = 0;
@@ -4101,7 +4114,7 @@ index 2c61727..4c2ed56 100644
      if (!h)
          h = bridge_resolve_handle(object);
      if (!h)
-@@ -2097,6 +2577,7 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2097,6 +2578,7 @@ static void bridge_KeWaitForSingleObject(void)
      g_eax = (uint32_t)xbox_KeWaitForSingleObject(
          h, wait_reason, wait_mode,
          (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
@@ -4109,7 +4122,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
-@@ -2266,6 +2747,12 @@ static void bridge_MmQueryAddressProtect(void)
+@@ -2266,6 +2748,12 @@ static void bridge_MmQueryAddressProtect(void)
  {
      uint32_t address = STACK_ARG(0);
  
@@ -4122,7 +4135,7 @@ index 2c61727..4c2ed56 100644
      g_eax = address ? (uint32_t)xbox_MmQueryAddressProtect(XBOX_TO_NATIVE(address))
                      : 0;
  }
-@@ -2417,6 +2904,7 @@ static void bridge_MmSetAddressProtect(void)
+@@ -2417,6 +2905,7 @@ static void bridge_MmSetAddressProtect(void)
      uint32_t prot = STACK_ARG(2);
  
      xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
@@ -4130,7 +4143,7 @@ index 2c61727..4c2ed56 100644
      g_eax = 0;
  }
  
-@@ -2456,6 +2944,8 @@ static void bridge_AvSetDisplayMode(void)
+@@ -2456,6 +2945,8 @@ static void bridge_AvSetDisplayMode(void)
           * correctly a few megabytes away. */
          if (fb_va && fb_va < XBOX_CONTIG_SIZE)
              fb_va = XBOX_CONTIG_BASE + fb_va;
@@ -4139,7 +4152,7 @@ index 2c61727..4c2ed56 100644
  
          xbox_FramebufferWindowSet(fb_va, pitch);
          xbox_FramebufferWindowStart();
-@@ -2589,7 +3079,20 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+@@ -2589,7 +3080,20 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
          g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
          g_esp -= 4; BRIDGE_MEM32(g_esp) = dpc_va;
          g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
@@ -4161,7 +4174,7 @@ index 2c61727..4c2ed56 100644
          callback_regs_restore(&saved, 0);
      }
      return 1;
-@@ -2609,6 +3112,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+@@ -2609,6 +3113,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
   * The lock is the one-CPU gate the device models deliver ISRs under (one
   * for all interrupts, not the interrupt object's own).
   */
@@ -4171,7 +4184,7 @@ index 2c61727..4c2ed56 100644
  static void bridge_KeSynchronizeExecution(void)
  {
      uint32_t routine = STACK_ARG(1);
-@@ -2643,7 +3149,10 @@ static void bridge_KeSynchronizeExecution(void)
+@@ -2643,7 +3150,10 @@ static void bridge_KeSynchronizeExecution(void)
      xbox_DispatchGateEnter();
      {
          int took = xbox_GuestCpuEnterCallback();
@@ -4183,7 +4196,7 @@ index 2c61727..4c2ed56 100644
          xbox_GuestCpuLeaveCallback(took);
      }
      xbox_DispatchGateLeave();
-@@ -2710,6 +3219,24 @@ static void dpc_lock(void)
+@@ -2710,6 +3220,24 @@ static void dpc_lock(void)
      EnterCriticalSection(&g_dpc_lock);
  }
  
@@ -4208,7 +4221,7 @@ index 2c61727..4c2ed56 100644
  int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
  {
      LONG tail, next;
-@@ -2740,6 +3267,7 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
+@@ -2740,6 +3268,7 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
       * a DPC that no guest thread picks up at a raise would wait it out. */
      if (xbox_DpcOnRaise())
          xbox_HostTimerWake();
@@ -4216,7 +4229,7 @@ index 2c61727..4c2ed56 100644
      return 1;
  }
  
-@@ -2823,19 +3351,34 @@ static int kernel_call_isr(uint32_t vector)
+@@ -2823,19 +3352,34 @@ static int kernel_call_isr(uint32_t vector)
   * bit 24 to say the PCRTC block is the source. Without those the handler looks,
   * finds nothing, and correctly declines.
   *
@@ -4255,7 +4268,7 @@ index 2c61727..4c2ed56 100644
  
  /* Milliseconds on the performance counter, for the vblank schedule, the
   * kernel timers and the vblank ack wait. GetTickCount64 is not good enough
-@@ -3078,12 +3621,17 @@ static int kernel_vblank_mode(void)
+@@ -3078,12 +3622,17 @@ static int kernel_vblank_mode(void)
  /* The one vblank count. The tick increments it directly, the 60 Hz
   * schedule through kernel_vblank_count; only one of the two ever runs. */
  static volatile LONG g_vblank_total;
@@ -4273,7 +4286,7 @@ index 2c61727..4c2ed56 100644
  /* Count one vblank, and once per 600 print a line that
   * should read ~10000 ms. Also the shortest and longest gap between two, by
   * the performance counter rather than the clock the schedule runs on. */
-@@ -3096,6 +3644,11 @@ static void kernel_vblank_count(long long now)
+@@ -3096,6 +3645,11 @@ static void kernel_vblank_count(long long now)
      LARGE_INTEGER q;
  
      InterlockedIncrement(&g_vblank_total);
@@ -4285,7 +4298,7 @@ index 2c61727..4c2ed56 100644
      if (!qf.QuadPart)
          QueryPerformanceFrequency(&qf);
      QueryPerformanceCounter(&q);
-@@ -3343,40 +3896,357 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
+@@ -3343,40 +3897,357 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
      return 1;
  }
  
@@ -4630,7 +4643,7 @@ index 2c61727..4c2ed56 100644
 +static void kernel_vblank_tick(void)
 +{
 +    if (!vblank_enabled())
-         return;
++        return;
 +    if (!vblank_tick_due())
 +        return;
 +    InterlockedIncrement(&g_vblank_total);
@@ -4642,14 +4655,14 @@ index 2c61727..4c2ed56 100644
 +    InterlockedIncrement(&ke3_vbn);                          /* [ke3] */
 +    if (g_nv2a_gpu_event)
 +        SetEvent(g_nv2a_gpu_event);
++
++    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR)) {
++        InterlockedIncrement(&ke3_vb[2]);
+         return;
++    }
  
 -    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
 -    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
-+    if (!xbox_GetConnectedInterrupt(NV2A_VECTOR)) {
-+        InterlockedIncrement(&ke3_vb[2]);
-+        return;
-+    }
-+
 +    if (s_irq_w1c) {
 +        s_pcrtc_pending |= NV2A_PCRTC_INTR_VBLANK;
 +        nv2a_intr_publish();
@@ -4665,7 +4678,7 @@ index 2c61727..4c2ed56 100644
          if (n++ < 3)
              fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
                      claimed < 0 ? "not callable" :
-@@ -3385,53 +4255,547 @@ static void kernel_vblank_tick(void)
+@@ -3385,53 +4256,643 @@ static void kernel_vblank_tick(void)
      }
  }
  
@@ -4912,18 +4925,68 @@ index 2c61727..4c2ed56 100644
 + * raises SIGTRAP on this thread right after the write, si_perf_data naming
 + * the address (Linux 5.13). SA_NODEFER, because the handler's own writes
 + * fire too and a blocked one would end the process; s_irq_self lets them
-+ * through, as on Windows. */
++ * through, as on Windows.
++ *
++ * Where perf events are refused (Ubuntu's default), a helper process sets the
++ * debug registers instead (hw_watch_x86_64.c). RECOMP_SWAP_IRQ=helper uses
++ * that way at once, for testing. */
 +typedef uint64_t DWORD64;
++#ifndef TRAP_HWBKPT
++#define TRAP_HWBKPT 4
++#endif
 +#ifndef TRAP_PERF
 +#define TRAP_PERF 6
 +#endif
 +static struct sigaction s_irq_prev_trap;
++
++static void nv2a_irq_written(uintptr_t a)
++{
++    if (a && a == s_kick_host) {
++        volatile uint32_t *r = (volatile uint32_t *)a;
++        if (*r & 0x00010000u)
++            *r &= ~0x00010000u;
++    } else if (!s_irq_self && GetCurrentThreadId() == g_timer_tid) {
++        nv2a_irq_hit(a);
++    }
++}
++
++#if defined(__x86_64__)
++static uint64_t s_hw_watch[4];            /* what the helper set, on any thread */
++
++static void nv2a_irq_hwbkpt(const void *uc)
++{
++    int i;
++
++    if (s_irq_self && GetCurrentThreadId() == g_timer_tid)
++        return;
++    i = hw_watch_which(uc, s_hw_watch, 4);
++    if (i >= 0) {
++        nv2a_irq_written((uintptr_t)s_hw_watch[i]);
++    } else {
++        /* A store the decoder does not know. An acknowledge still shows in
++         * the registers: whatever is pending there is what was written back. */
++        static int said;
++        if (said++ < 3)
++            fprintf(stderr, "  [NV2A] a watched write was not decoded\n");
++        for (i = 1; i < 4; i++)
++            if (s_hw_watch[i])
++                nv2a_irq_written((uintptr_t)s_hw_watch[i]);
++    }
++}
++#endif
 +
 +static void nv2a_irq_sigtrap(int sig, siginfo_t *si, void *uc)
 +{
 +    int saved = errno;
 +    uintptr_t a;
 +
++#if defined(__x86_64__)
++    if (si->si_code == TRAP_HWBKPT && (s_hw_watch[0] || s_hw_watch[1])) {
++        nv2a_irq_hwbkpt(uc);
++        errno = saved;
++        return;
++    }
++#endif
 +    if (si->si_code != TRAP_PERF) {
 +        if (s_irq_prev_trap.sa_flags & SA_SIGINFO)
 +            s_irq_prev_trap.sa_sigaction(sig, si, uc);
@@ -4937,29 +5000,15 @@ index 2c61727..4c2ed56 100644
 +    }
 +    /* si_perf_data follows si_addr; older C libraries have no name for it. */
 +    a = (uintptr_t)*(const unsigned long *)((const char *)&si->si_addr + sizeof(void *));
-+    if (a && a == s_kick_host) {
-+        volatile uint32_t *r = (volatile uint32_t *)a;
-+        if (*r & 0x00010000u)
-+            *r &= ~0x00010000u;
-+    } else if (!s_irq_self && GetCurrentThreadId() == g_timer_tid) {
-+        nv2a_irq_hit(a);
-+    }
++    nv2a_irq_written(a);
 +    errno = saved;
 +}
 +
-+static int irq_watch_self(DWORD64 dr1, DWORD64 dr2, DWORD64 dr3)
++static int irq_watch_perf(DWORD64 dr1, DWORD64 dr2, DWORD64 dr3)
 +{
-+    static volatile LONG done;
 +    DWORD64 at[3] = { dr1, dr2, dr3 };
 +    int fd[3] = { -1, -1, -1 }, i;
 +
-+    if (InterlockedCompareExchange(&done, 1, 0) == 0) {
-+        struct sigaction sa;
-+        memset(&sa, 0, sizeof sa);
-+        sa.sa_sigaction = nv2a_irq_sigtrap;
-+        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
-+        sigaction(SIGTRAP, &sa, &s_irq_prev_trap);
-+    }
 +    for (i = 0; i < 3; i++) {
 +        struct perf_event_attr pe;
 +        if (!at[i])
@@ -4987,10 +5036,70 @@ index 2c61727..4c2ed56 100644
 +    }
 +    return 1;                             /* the events live as long as the thread */
 +}
++
++static int irq_watch_self(DWORD64 dr1, DWORD64 dr2, DWORD64 dr3)
++{
++    static volatile LONG done;
++    const char *v = getenv("RECOMP_SWAP_IRQ");
++
++    if (InterlockedCompareExchange(&done, 1, 0) == 0) {
++        struct sigaction sa;
++        memset(&sa, 0, sizeof sa);
++        sa.sa_sigaction = nv2a_irq_sigtrap;
++        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
++        sigaction(SIGTRAP, &sa, &s_irq_prev_trap);
++    }
++    if (!(v && !strcmp(v, "helper")) && irq_watch_perf(dr1, dr2, dr3))
++        return 1;
++#if defined(__x86_64__)
++    {
++        uint64_t at[3] = { dr1, dr2, dr3 };
++        int e = hw_watch_self(at, 3);
++        if (e == 0) {
++            /* The kick is on the title's threads, the timer thread's three
++             * are its own: a slot for each. */
++            if (dr1 == s_kick_host) {
++                s_hw_watch[0] = dr1;
++            } else {
++                s_hw_watch[1] = dr1;
++                s_hw_watch[2] = dr2;
++                s_hw_watch[3] = dr3;
++            }
++            fprintf(stderr, "  [NV2A] breakpoints set by a helper process\n");
++            return 1;
++        }
++        fprintf(stderr, "  [NV2A] helper breakpoints: %s\n", strerror(e));
++    }
++#endif
++    return 0;
++}
 +#else
 +typedef uint64_t DWORD64;
 +static int irq_watch_self(DWORD64 dr1, DWORD64 dr2, DWORD64 dr3)
 +{ (void)dr1; (void)dr2; (void)dr3; return 0; }
++#endif
++
++#if !defined(_WIN32)
++/* Tried on a thread of its own, which takes the breakpoint with it. */
++static void *swap_irq_probe(void *ok)
++{
++    static uint32_t word;
++    *(int *)ok = irq_watch_self((DWORD64)(uintptr_t)&word, 0, 0);
++    return NULL;
++}
++
++int xbox_SwapIrqAvailable(void)
++{
++    const char *v = getenv("RECOMP_SWAP_IRQ");
++    pthread_t t;
++    int ok = 0;
++
++    if (v && !strcmp(v, "0"))
++        return 1;                         /* off by choice */
++    if (pthread_create(&t, NULL, swap_irq_probe, &ok) == 0)
++        pthread_join(t, NULL);
++    return ok;
++}
 +#endif
 +
 +/* The PFB flush kick, answered the moment the title asks.
@@ -5253,7 +5362,7 @@ index 2c61727..4c2ed56 100644
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
  int xbox_DpcDrainTimer(int *ran)
-@@ -3460,9 +4824,122 @@ int xbox_DpcDrainHere(void)
+@@ -3460,9 +4921,122 @@ int xbox_DpcDrainHere(void)
   * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
   *                       PVOID DeferredContext)
   *
@@ -5378,7 +5487,7 @@ index 2c61727..4c2ed56 100644
  static void bridge_KeInitializeDpc(void)
  {
      uint32_t dpc_va = STACK_ARG(0);
-@@ -3473,18 +4950,19 @@ static void bridge_KeInitializeDpc(void)
+@@ -3473,18 +5047,19 @@ static void bridge_KeInitializeDpc(void)
       * makes this memset write through NULL inside the bridge. The export
       * returns void, so refusing is doing nothing -- which is what the real
       * kernel does with an object it cannot write. */
@@ -5401,7 +5510,7 @@ index 2c61727..4c2ed56 100644
      g_eax = 0;
  }
  
-@@ -3848,6 +5326,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3848,6 +5423,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          }
          g_fs_base = tib;
      }
@@ -5409,7 +5518,7 @@ index 2c61727..4c2ed56 100644
  
      if (!kernel_timer_paced()) {
          /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-@@ -3857,10 +5336,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3857,10 +5433,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
              long long timer_due;
              int ran;
  
@@ -5426,7 +5535,7 @@ index 2c61727..4c2ed56 100644
              kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
          }
      }
-@@ -3892,6 +5374,22 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
+@@ -3892,6 +5471,22 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
      int i, free_slot = -1;
      uint32_t was_set = 0;
  
@@ -5449,7 +5558,7 @@ index 2c61727..4c2ed56 100644
      if (!g_timer_started) {
          InitializeCriticalSection(&g_timer_lock);
          g_timer_started = 1;
-@@ -4183,6 +5681,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -4183,6 +5778,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
      return (HANDLE)(uintptr_t)token;
  }
  
@@ -5459,7 +5568,7 @@ index 2c61727..4c2ed56 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -4665,6 +6166,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
+@@ -4665,6 +6263,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
   * lives in guest stack memory that a title can corrupt: records must climb
   * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
   * chain that breaks any of those is truncated instead of followed.
@@ -5470,7 +5579,7 @@ index 2c61727..4c2ed56 100644
   */
  #define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
  #define XBOX_EXCEPTION_UNWINDING  0x02u
-@@ -4678,6 +6183,7 @@ static void bridge_RtlUnwind(void)
+@@ -4678,6 +6280,7 @@ static void bridge_RtlUnwind(void)
      uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
      uint32_t prev_reg     = 0;
      uint32_t scratch      = 0;
@@ -5478,7 +5587,7 @@ index 2c61727..4c2ed56 100644
      int      guard;
  
      /* An unwind with no record of its own still has to tell the handlers it
-@@ -4697,7 +6203,7 @@ static void bridge_RtlUnwind(void)
+@@ -4697,7 +6300,7 @@ static void bridge_RtlUnwind(void)
  
          if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
              break;
@@ -5487,7 +5596,7 @@ index 2c61727..4c2ed56 100644
              break;                       /* not a stack frame: chain is broken */
          if (prev_reg && reg <= prev_reg)
              break;                       /* not climbing: cycle or corruption */
-@@ -4874,6 +6380,16 @@ static void bridge_NtReadFile(void)
+@@ -4874,6 +6477,16 @@ static void bridge_NtReadFile(void)
                      got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
          fflush(stderr);
      }
@@ -5504,7 +5613,7 @@ index 2c61727..4c2ed56 100644
      bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
      bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                              iostatus);
-@@ -5110,25 +6626,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -5110,25 +6723,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -5593,7 +5702,7 @@ index 2c61727..4c2ed56 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -6328,23 +7903,20 @@ static void bridge_IoSetIoCompletion(void)
+@@ -6328,23 +8000,20 @@ static void bridge_IoSetIoCompletion(void)
  
  static void bridge_IoStartNextPacket(void)
  {
@@ -5620,7 +5729,7 @@ index 2c61727..4c2ed56 100644
      g_eax = 0;
  }
  
-@@ -6504,6 +8076,41 @@ static void bridge_RtlRip(void)
+@@ -6504,6 +8173,41 @@ static void bridge_RtlRip(void)
      g_eax = 0;
  }
  
@@ -5662,7 +5771,7 @@ index 2c61727..4c2ed56 100644
  /* ── RtlAnsiStringToUnicodeString (ordinal 260, 3 args) ──────────────────
   *
   * NOT a call into xbox_RtlAnsiStringToUnicodeString. That one HeapAllocs on
-@@ -6522,9 +8129,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6522,9 +8226,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5673,7 +5782,7 @@ index 2c61727..4c2ed56 100644
  
      if (!dst_va || !src_va) {
          g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
-@@ -6532,13 +8138,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6532,13 +8235,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
      }
      s_len   = BRIDGE_MEM16(src_va + 0);
      s_buf_va = BRIDGE_MEM32(src_va + 4);
@@ -5688,7 +5797,7 @@ index 2c61727..4c2ed56 100644
      if (do_alloc) {
          d_buf_va = xbox_HeapAlloc(unicode_bytes, 16);
          if (!d_buf_va) {
-@@ -6548,8 +8153,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6548,8 +8250,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          BRIDGE_MEM16(dst_va + 2) = (uint16_t)unicode_bytes;
          BRIDGE_MEM32(dst_va + 4) = d_buf_va;
      } else {
@@ -5699,7 +5808,7 @@ index 2c61727..4c2ed56 100644
              return;
          }
          d_buf_va = BRIDGE_MEM32(dst_va + 4);
-@@ -6559,16 +8164,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+@@ -6559,16 +8261,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
          }
      }
  
@@ -5720,7 +5829,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* ── RtlUnicodeStringToAnsiString (ordinal 308, 3 args)
-@@ -6578,54 +8177,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
+@@ -6578,54 +8274,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
      uint32_t dst_va  = STACK_ARG(0);
      uint32_t src_va  = STACK_ARG(1);
      uint32_t do_alloc = STACK_ARG(2);
@@ -5794,7 +5903,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* ── NtDuplicateObject (ordinal 197, 3 args)
-@@ -6740,6 +8334,7 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6740,6 +8431,7 @@ static void bridge_RtlAppendStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5802,7 +5911,7 @@ index 2c61727..4c2ed56 100644
      if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
-@@ -6747,6 +8342,16 @@ static void bridge_RtlAppendStringToString(void)
+@@ -6747,6 +8439,16 @@ static void bridge_RtlAppendStringToString(void)
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
@@ -5819,7 +5928,7 @@ index 2c61727..4c2ed56 100644
  /* 262: NTSTATUS RtlAppendUnicodeStringToString(PXBOX_UNICODE_STRING, PXBOX_UNICODE_STRING) */
  static void bridge_RtlAppendUnicodeStringToString(void)
  {
-@@ -6761,10 +8366,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
+@@ -6761,10 +8463,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
      d_buf = BRIDGE_MEM32(dst_va + 4);
      s_len = BRIDGE_MEM16(src_va + 0);
      s_buf = BRIDGE_MEM32(src_va + 4);
@@ -5832,7 +5941,7 @@ index 2c61727..4c2ed56 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -6785,12 +8392,15 @@ static void bridge_RtlAppendUnicodeToString(void)
+@@ -6785,12 +8489,15 @@ static void bridge_RtlAppendUnicodeToString(void)
      if ((uint32_t)d_len + add_bytes > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
      memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(src_va), add_bytes);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + add_bytes);
@@ -5849,7 +5958,7 @@ index 2c61727..4c2ed56 100644
  
  /* 270: LONG RtlCompareString(PXBOX_ANSI_STRING, PXBOX_ANSI_STRING, BOOLEAN) */
  static void bridge_RtlCompareString(void)
-@@ -6807,13 +8417,14 @@ static void bridge_RtlCompareString(void)
+@@ -6807,13 +8514,14 @@ static void bridge_RtlCompareString(void)
      l2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5866,7 +5975,7 @@ index 2c61727..4c2ed56 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6836,13 +8447,14 @@ static void bridge_RtlCompareUnicodeString(void)
+@@ -6836,13 +8544,14 @@ static void bridge_RtlCompareUnicodeString(void)
      b2 = BRIDGE_MEM16(s2_va + 0);
      p1 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
      p2 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
@@ -5883,7 +5992,7 @@ index 2c61727..4c2ed56 100644
          if (a != b) { diff = a - b; break; }
      }
      if (!diff)
-@@ -6917,6 +8529,7 @@ static void bridge_RtlCopyUnicodeString(void)
+@@ -6917,6 +8626,7 @@ static void bridge_RtlCopyUnicodeString(void)
      if (copy && d_buf && s_buf)
          memcpy(XBOX_TO_NATIVE(d_buf), XBOX_TO_NATIVE(s_buf), copy);
      BRIDGE_MEM16(dst_va + 0) = (uint16_t)copy;
@@ -5891,7 +6000,7 @@ index 2c61727..4c2ed56 100644
      g_eax = 0;
  }
  
-@@ -7045,7 +8658,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7045,7 +8755,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5900,7 +6009,7 @@ index 2c61727..4c2ed56 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7053,7 +8666,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
+@@ -7053,7 +8763,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towlower((wint_t)sp[i]);
@@ -5910,7 +6019,7 @@ index 2c61727..4c2ed56 100644
      BRIDGE_MEM16(dst_va + 0) = s_len;
      g_eax = 0;   /* STATUS_SUCCESS */
  }
-@@ -7082,7 +8696,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7082,7 +8793,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
      } else {
          d_max = BRIDGE_MEM16(dst_va + 2);
          d_buf = BRIDGE_MEM32(dst_va + 4);
@@ -5919,7 +6028,7 @@ index 2c61727..4c2ed56 100644
          if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
      }
  
-@@ -7090,105 +8704,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
+@@ -7090,105 +8801,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
      dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
      for (i = 0; i < (uint32_t)(s_len / 2); i++)
          dp[i] = (uint16_t)towupper((wint_t)sp[i]);
@@ -6073,7 +6182,7 @@ index 2c61727..4c2ed56 100644
      g_eax = 0;   /* STATUS_SUCCESS */
  }
  
-@@ -7230,28 +8814,21 @@ static void bridge_RtlZeroMemory(void)
+@@ -7230,28 +8911,21 @@ static void bridge_RtlZeroMemory(void)
  }
  
  /* ── Rtl MultiByte <-> Unicode (ordinals 299, 300, 310, 311, 315) ──
@@ -6111,7 +6220,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* 300: NTSTATUS RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString,
-@@ -7259,97 +8836,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
+@@ -7259,97 +8933,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
  static void bridge_RtlMultiByteToUnicodeSize(void)
  {
      uint32_t bytes_va = STACK_ARG(0);
@@ -6225,7 +6334,7 @@ index 2c61727..4c2ed56 100644
  static void bridge_RtlCharToInteger(void)
  {
      uint32_t str_va = STACK_ARG(0);
-@@ -7373,9 +8897,11 @@ static void bridge_RtlCharToInteger(void)
+@@ -7373,9 +8994,11 @@ static void bridge_RtlCharToInteger(void)
      else if (*p == '+') p++;
  
      if (base_ == 0) {
@@ -6240,7 +6349,7 @@ index 2c61727..4c2ed56 100644
      }
  
      for (; *p; p++) {
-@@ -7429,15 +8955,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
+@@ -7429,15 +9052,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
      else if (i < nch && wp[i] == (uint16_t)'+') i++;
  
      if (base_ == 0) {
@@ -6259,7 +6368,7 @@ index 2c61727..4c2ed56 100644
      }
  
      for (; i < nch; i++) {
-@@ -8539,6 +10060,8 @@ static void bridge_KePulseEvent(void)
+@@ -8539,6 +10157,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -6268,7 +6377,7 @@ index 2c61727..4c2ed56 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8607,6 +10130,14 @@ static void bridge_KeResetEvent(void)
+@@ -8607,6 +10227,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -6283,7 +6392,7 @@ index 2c61727..4c2ed56 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8839,6 +10370,16 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8839,6 +10467,16 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -6300,7 +6409,7 @@ index 2c61727..4c2ed56 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -9334,6 +10875,7 @@ static void bridge_PsCreateSystemThread(void)
+@@ -9334,6 +10972,7 @@ static void bridge_PsCreateSystemThread(void)
      /* Fake handle until the worker path can write a real one. */
      if (xbox_handle_ptr)
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
@@ -6308,7 +6417,7 @@ index 2c61727..4c2ed56 100644
  
      if (start_routine) {
          recomp_func_t fn = recomp_lookup(start_routine);
-@@ -9543,8 +11085,8 @@ static void bridge_RtlRaiseStatus(void)
+@@ -9543,8 +11182,8 @@ static void bridge_RtlRaiseStatus(void)
   * read the wrong fixed arguments for the two non-counted variants: RtlSprintf's
   * "count" was the format pointer, and the vararg list started one slot early.
   * This walks the format itself and formats each conversion with the host CRT,
@@ -6319,7 +6428,7 @@ index 2c61727..4c2ed56 100644
   */
  
  /* Guest cursor over the variadic argument slots. */
-@@ -9557,23 +11099,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
+@@ -9557,23 +11196,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
  
  static uint64_t bridge_va_next64(uint32_t *pos)
  {
@@ -6350,7 +6459,7 @@ index 2c61727..4c2ed56 100644
  
      while (fmt[i] && used + 1 < cap) {
          if (fmt[i] != '%') {
-@@ -9590,14 +11129,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9590,14 +11226,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
          {
              char flags[8];
              int  nflags = 0;
@@ -6366,7 +6475,7 @@ index 2c61727..4c2ed56 100644
  
              while (fmt[i] && strchr("-+ 0#", fmt[i]) && nflags < 7)
                  flags[nflags++] = fmt[i++];
-@@ -9665,11 +11202,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9665,11 +11299,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      long long v = (long long)bridge_va_next64(&pos);
                      *cp++ = 'd'; *cp = 0;
@@ -6380,7 +6489,7 @@ index 2c61727..4c2ed56 100644
                  }
                  break;
              }
-@@ -9677,11 +11214,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9677,11 +11311,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = 'u'; *cp = 0;
@@ -6394,7 +6503,7 @@ index 2c61727..4c2ed56 100644
                  }
                  break;
              }
-@@ -9689,18 +11226,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9689,18 +11323,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  if (len == 4) {
                      unsigned long long v = bridge_va_next64(&pos);
                      *cp++ = spec; *cp = 0;
@@ -6416,7 +6525,7 @@ index 2c61727..4c2ed56 100644
                  break;
              }
              case 's': {
-@@ -9708,107 +11245,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+@@ -9708,107 +11342,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                  const char *gs = sva ? (const char *)XBOX_TO_NATIVE(sva)
                                       : "(null)";
                  *cp++ = 's'; *cp = 0;
@@ -6576,7 +6685,7 @@ index 2c61727..4c2ed56 100644
  }
  
  /* ═══════════════════════════════════════════════════════════════════════════
-@@ -9905,9 +11433,9 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
+@@ -9905,9 +11530,9 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
      case  73: return 12;  /* IoInitializeIrp (3) */
      case  74: return  8;  /* IoInvalidDeviceRequest (2) */
      case  79: return 20;  /* IoSetIoCompletion (5) */
@@ -6589,7 +6698,7 @@ index 2c61727..4c2ed56 100644
      case  84: return 32;  /* IoSynchronousDeviceIoControlRequest (8) */
      case  85: return 20;  /* IoSynchronousFsdRequest (5) */
      case  86: return  0;  /* IofCallDriver (fastcall: args in ecx/edx) */
-@@ -11175,6 +12703,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11175,6 +12800,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -6741,7 +6850,7 @@ index 2c61727..4c2ed56 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11188,6 +12861,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11188,6 +12958,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -6750,7 +6859,7 @@ index 2c61727..4c2ed56 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11321,3 +12996,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11321,3 +13093,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -24183,6 +24292,247 @@ index 60f52db..7b772fd 100644
  void xbox_ProtectMirrorsForDebug(void);
  
  /* Trapped hardware registers (APU, AC'97 bus master, USB OHCI). A title's
+diff --git a/src/platform/hw_watch_x86_64.c b/src/platform/hw_watch_x86_64.c
+new file mode 100644
+index 0000000..e25a109
+--- /dev/null
++++ b/src/platform/hw_watch_x86_64.c
+@@ -0,0 +1,212 @@
++/*
++ * hw_watch_x86_64.c -- write watchpoints on the calling thread, Linux x86-64,
++ * without perf_event_open.
++ *
++ * Distributions that set kernel.perf_event_paranoid above 2 (Ubuntu ships 4)
++ * refuse perf events to ordinary users. The debug registers can also be set
++ * through ptrace, and a process may always name one of its own children as the
++ * one allowed to do that (PR_SET_PTRACER; Yama's default ptrace_scope of 1).
++ * So a short-lived helper process stops this thread, writes DR0-DR3 and DR7,
++ * and lets it go. The kernel keeps the breakpoints for the thread's life after
++ * the tracer has gone, and raises SIGTRAP with si_code TRAP_HWBKPT right after
++ * each write. Refused under a debugger and with ptrace_scope 2 or 3.
++ *
++ * That signal does not say which address was written (DR6 is not visible to
++ * user code), so hw_watch_which() works it out from the store just executed.
++ */
++#if defined(__linux__) && defined(__x86_64__)
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE 1                     /* clone, REG_* */
++#endif
++#include "hw_watch_x86_64.h"
++
++#include <errno.h>
++#include <sched.h>
++#include <signal.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/prctl.h>
++#include <sys/ptrace.h>
++#include <sys/syscall.h>
++#include <sys/ucontext.h>
++#include <sys/user.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#ifndef PR_SET_PTRACER
++#define PR_SET_PTRACER 0x59616d61
++#endif
++#ifndef TRAP_HWBKPT
++#define TRAP_HWBKPT 4
++#endif
++
++typedef struct {
++    pid_t tid;
++    volatile int go;                      /* the helper has been given leave */
++    const uint64_t *at;
++    int n;
++} HwWatchJob;
++
++/* In the helper. It shares the caller's memory, and its errno: the caller
++ * only waits meanwhile. */
++static int hw_watch_helper(void *p)
++{
++    HwWatchJob *j = (HwWatchJob *)p;
++    const size_t dr = offsetof(struct user, u_debugreg);
++    unsigned long dr7 = 0;
++    int i, st, err = 0;
++
++    while (!__atomic_load_n(&j->go, __ATOMIC_ACQUIRE))
++        sched_yield();
++    if (ptrace(PTRACE_SEIZE, j->tid, NULL, NULL) != 0)
++        return errno ? errno : EPERM;
++    if (ptrace(PTRACE_INTERRUPT, j->tid, NULL, NULL) != 0
++        || waitpid(j->tid, &st, __WALL) != j->tid || !WIFSTOPPED(st))
++        return errno ? errno : ESRCH;     /* leaving detaches */
++    for (i = 0; i < j->n; i++) {
++        if (!j->at[i])
++            continue;
++        if (ptrace(PTRACE_POKEUSER, j->tid, (void *)(dr + 8u * (size_t)i), (void *)(uintptr_t)j->at[i]) != 0)
++            err = errno;
++        /* Li; RW = 01 (write) and LEN = 11 (4 bytes). */
++        dr7 |= (1ul << (2 * i)) | (1ul << (16 + 4 * i)) | (3ul << (18 + 4 * i));
++    }
++    if (!err && ptrace(PTRACE_POKEUSER, j->tid, (void *)(dr + 8u * 7u), (void *)dr7) != 0)
++        err = errno;
++    ptrace(PTRACE_DETACH, j->tid, NULL, NULL);
++    return err;
++}
++
++int hw_watch_self(const uint64_t *at, int n)
++{
++    static char stack[32768] __attribute__((aligned(16)));
++    static volatile int busy;             /* one at a time: one stack */
++    HwWatchJob j;
++    pid_t pid;
++    int st = 0, r;
++
++    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE))
++        sched_yield();
++    memset(&j, 0, sizeof j);
++    j.tid = (pid_t)syscall(SYS_gettid);
++    j.at = at;
++    j.n = n > 4 ? 4 : n;
++    /* Shared memory, so nothing is copied; no exit signal, so no SIGCHLD. */
++    pid = clone(hw_watch_helper, stack + sizeof stack, CLONE_VM, &j);
++    if (pid < 0) {
++        r = errno;
++    } else {
++        prctl(PR_SET_PTRACER, (unsigned long)pid, 0, 0, 0);   /* fails without Yama: not needed */
++        __atomic_store_n(&j.go, 1, __ATOMIC_RELEASE);
++        while ((r = waitpid(pid, &st, __WALL)) < 0 && errno == EINTR)
++            ;
++        r = r != pid ? errno : WIFEXITED(st) ? WEXITSTATUS(st) : ECHILD;
++        prctl(PR_SET_PTRACER, 0, 0, 0, 0);
++    }
++    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
++    return r;
++}
++
++/* The memory operand's address of the instruction at p, which ends at `end`;
++ * 0 if there is none or its length does not fit. */
++static uintptr_t hw_watch_operand(const uint8_t *p, const uint8_t *end, const greg_t *g)
++{
++    static const uint8_t map[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP,
++        REG_RSI, REG_RDI, REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
++    int x = 0, b = 0, mod, rm;
++    uint64_t a = 0;
++    ptrdiff_t left;
++
++    while (p < end && (*p == 0x66 || *p == 0xF0 || *p == 0xF2 || *p == 0xF3))
++        p++;
++    if (end - p < 2)
++        return 0;
++    if (*p == 0xC5) {                     /* VEX */
++        p += 2;
++    } else if (*p == 0xC4) {
++        x = !(p[1] & 0x40);
++        b = !(p[1] & 0x20);
++        p += 3;
++    } else {
++        if ((*p & 0xF0) == 0x40) {
++            x = *p >> 1 & 1;
++            b = *p & 1;
++            p++;
++        }
++        if (p < end && *p == 0x0F) {
++            p++;
++            if (p < end && (*p == 0x38 || *p == 0x3A))
++                p++;
++        }
++    }
++    p++;                                  /* the opcode */
++    if (p >= end)
++        return 0;
++    mod = *p >> 6;
++    rm = *p++ & 7;
++    if (mod == 3)
++        return 0;
++    if (rm == 4) {
++        int sib, base, index;
++        if (p >= end)
++            return 0;
++        sib = *p++;
++        base = sib & 7;
++        index = (sib >> 3 & 7) | x << 3;
++        if (index != 4)
++            a = (uint64_t)g[map[index]] << (sib >> 6);
++        if (base == 5 && mod == 0)
++            mod = 4;                      /* disp32 and no base */
++        else
++            a += (uint64_t)g[map[base | b << 3]];
++    } else if (rm == 5 && mod == 0) {
++        a = (uint64_t)(uintptr_t)end;     /* RIP-relative */
++        mod = 4;
++    } else {
++        a = (uint64_t)g[map[rm | b << 3]];
++    }
++    if (mod == 1) {
++        if (end - p < 1)
++            return 0;
++        a += (uint64_t)(int64_t)(int8_t)*p++;
++    } else if (mod) {
++        int32_t d;
++        if (end - p < 4)
++            return 0;
++        memcpy(&d, p, 4);
++        a += (uint64_t)(int64_t)d;
++        p += 4;
++    }
++    left = end - p;                       /* an immediate, if any */
++    return left == 0 || left == 1 || left == 2 || left == 4 ? (uintptr_t)a : 0;
++}
++
++/* In a TRAP_HWBKPT handler: the index of the watched word the instruction just
++ * before RIP wrote, or -1. Its registers still hold the address, so each
++ * length it could have is tried until its operand is a watched word (or, for
++ * a wider store, begins up to 28 bytes before one). */
++int hw_watch_which(const void *uc, const uint64_t *at, int n)
++{
++    const greg_t *g = ((const ucontext_t *)uc)->uc_mcontext.gregs;
++    const uint8_t *end = (const uint8_t *)(uintptr_t)g[REG_RIP];
++    int wide = -1, len, i;
++
++    for (len = 2; len <= 15; len++) {
++        uintptr_t a = hw_watch_operand(end - len, end, g);
++        for (i = 0; a && i < n; i++) {
++            if (!at[i])
++                continue;
++            if (a == at[i])
++                return i;
++            if (wide < 0 && a < at[i] && at[i] - a <= 28)
++                wide = i;
++        }
++    }
++    return wide;
++}
++
++#else
++typedef int hw_watch_not_here;
++#endif
+diff --git a/src/platform/hw_watch_x86_64.h b/src/platform/hw_watch_x86_64.h
+new file mode 100644
+index 0000000..828d97d
+--- /dev/null
++++ b/src/platform/hw_watch_x86_64.h
+@@ -0,0 +1,17 @@
++/* hw_watch_x86_64.h -- write watchpoints on the calling thread for Linux
++ * x86-64 without perf_event_open. See hw_watch_x86_64.c. */
++#ifndef HW_WATCH_X86_64_H
++#define HW_WATCH_X86_64_H
++
++#if defined(__linux__) && defined(__x86_64__)
++#include <stdint.h>
++
++/* Watch up to four aligned 4-byte words (0 leaves one out) for writes by the
++ * calling thread, which gets SIGTRAP with si_code TRAP_HWBKPT right after each
++ * one. 0, or an errno. */
++int hw_watch_self(const uint64_t *at, int n);
++
++/* In that handler, from its ucontext: the index of the word written, or -1. */
++int hw_watch_which(const void *uc, const uint64_t *at, int n);
++#endif
++#endif
 diff --git a/src/platform/mmio_decode_x86_64.h b/src/platform/mmio_decode_x86_64.h
 index 1f9836e..68db797 100644
 --- a/src/platform/mmio_decode_x86_64.h

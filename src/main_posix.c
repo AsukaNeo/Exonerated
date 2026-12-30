@@ -36,6 +36,7 @@ extern void xbox_path_init(const char *game_dir, const char *save_dir);
 extern void xbox_PathSetIntroMovies(const char *names);
 extern void xbox_PathSetSkipIntros(int on);
 extern void xbox_OhciInit(void);
+extern int  xbox_SwapIrqAvailable(void);
 extern void dr_gameplay_init(void);
 extern void xbox_FramebufferOffer60(void);
 extern void xbox_FramebufferSettingsLoad(void);
@@ -258,6 +259,13 @@ int main(int argc, char **argv)
                  "Found: %s\nExpected: %s\n\nGame folder: %s",
                  found[0] ? found : "(could not be read)", DR_XBE_SHA1, s_game_dir);
         give_up(msg);
+        return 1;
+    }
+    if (!xbox_SwapIrqAvailable()) {         /* it would stop at the first screens */
+        give_up("This system doesn't let Exonerated watch its own memory, which the game's timing needs.\n\n"
+                "Linux allows it by default. A container, a sandbox, a debugger or a stricter security "
+                "setting can turn it off: kernel.yama.ptrace_scope has to be 0 or 1, or "
+                "kernel.perf_event_paranoid 2 or lower.");
         return 1;
     }
     default_env();
